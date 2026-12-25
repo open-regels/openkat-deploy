@@ -1,0 +1,19 @@
+# The site under test (test/site.bats): the pinned Caddy with the release's static files, and a
+# second Caddy standing in for rocky. site.bats sets the variables.
+
+services:
+  caddy:
+    image: ${CADDY_IMAGE:?}
+    ports:
+      - "127.0.0.1:18080:80"
+      - "127.0.0.1:18443:443"
+    volumes:
+      - ${SITE_CADDYFILE:?}:/etc/caddy/Caddyfile:ro
+      - ../../static:/srv/static:ro
+      - ${SITE_STATUS:?}:/srv/status:ro
+    depends_on: [rocky]
+
+  rocky:
+    image: ${CADDY_IMAGE:?}
+    volumes:
+      - ./upstream.Caddyfile:/etc/caddy/Caddyfile:ro

@@ -1,0 +1,12 @@
+# Stands in for rocky. It sends headers of its own, as Django and gunicorn do, so the tests see
+# which ones the site replaces and which it keeps.
+
+:8000 {
+	header {
+		Server "gunicorn"
+		X-Frame-Options "SAMEORIGIN"
+		Content-Security-Policy "default-src 'none'"
+		Cache-Control "max-age=60, public"
+	}
+	respond "rocky" 200
+}

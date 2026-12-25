@@ -1,0 +1,78 @@
+# The public site, openkat.open-regels.nl. Part of the release: a change here is deployed like a
+# change to compose.yml.
+#
+# The NSG restricts 443 and 22 to known addresses. Port 80 is open to everyone, for the ACME
+# HTTP-01 challenge only: Caddy answers that itself, everything else there is 404. So there is no
+# redirect to HTTPS. The TLS-ALPN challenge is off: it cannot work with 443 closed to the CA.
+{
+	auto_https disable_redirects
+
+	# Let's Encrypt only: naming an issuer also drops Caddy's ZeroSSL fallback.
+	cert_issuer acme {
+		disable_tlsalpn_challenge
+	}
+
+	# No HTTP/3: UDP 443 is not published, so it must not be advertised.
+	servers {
+		protocols h1 h2
+	}
+}
+
+# The response headers of OpenKAT's hardening.rst (v1.23.0). Left out: Clear-Site-Data, which
+# would log people out on every page, and the obsolete Expect-CT.
+(hardening) {
+	header {
+		# Applied when the response is written, so these replace what rocky sends.
+		defer
+		-Server
+		Strict-Transport-Security "max-age=31104000"
+		X-Frame-Options "DENY"
+		X-Content-Type-Options "nosniff"
+		X-Permitted-Cross-Domain-Policies "none"
+		# hardening.rst says no-referrer. With that, a browser sends `Origin: null` on the form
+		# POSTs of this site itself, Django's CSRF check refuses them and nobody can log in.
+		# same-origin is Django's default and still sends nothing to another site.
+		Referrer-Policy "same-origin"
+		Cross-Origin-Embedder-Policy "require-corp"
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Resource-Policy "same-origin"
+		Permissions-Policy "accelerometer=(), autoplay=(), camera=(), display-capture=(), document-domain=(), encrypted-media=(), fullscreen=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), picture-in-picture=(), publickey-credentials-get=(), screen-wake-lock=(), sync-xhr=(self), usb=(), web-share=(), xr-spatial-tracking=()"
+		# Added next to rocky's own policy, not instead of it: rocky's is stricter in places, and
+		# a browser enforces every policy it receives.
+		+Content-Security-Policy "default-src 'self'; object-src 'none'; child-src 'self'; frame-ancestors 'none'; upgrade-insecure-requests; block-all-mixed-content"
+	}
+}
+
+openkat.open-regels.nl {
+	import hardening
+
+	# Errors Caddy answers itself, such as a 502 while rocky is down, do not pass the above.
+	handle_errors {
+		import hardening
+		header Cache-Control "no-store, max-age=0"
+		respond {err.status_code}
+	}
+
+	# What the reconciler writes about the last deployment.
+	handle /deploy-status.json {
+		root * /srv/status
+		header Cache-Control "no-store"
+		file_server
+	}
+
+	handle /.well-known/security.txt {
+		root * /srv/static
+		file_server
+	}
+
+	handle {
+		# `>` replaces rocky's value.
+		header >Cache-Control "no-store, max-age=0"
+		reverse_proxy rocky:8000
+	}
+}
+
+:80 {
+	header -Server
+	respond 404
+}
