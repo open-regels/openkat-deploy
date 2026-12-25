@@ -90,6 +90,34 @@ image)
   done
   exit "$rc"
   ;;
+volume)
+  # docker volume inspect openkat_<volume>
+  for a in "$@"; do v=${a#openkat_}; done
+  if [ "$2" = inspect ] && [ -e "$STUB_DIR/volume_missing_$v" ]; then
+    echo "Error response from daemon: get openkat_$v: no such volume" >&2
+    exit 1
+  fi
+  ;;
+run)
+  # docker run ... -v openkat_<volume>:/v:ro -v <dir>:/out <image> tar ...: an
+  # archive that names its volume.
+  vol=""
+  out=""
+  for a in "$@"; do
+    case $a in
+    openkat_*:/v:ro) vol=${a#openkat_} vol=${vol%:/v:ro} ;;
+    *:/out) out=${a%:/out} ;;
+    esac
+  done
+  [ ! -e "$STUB_DIR/tar_hangs_$vol" ] || exec /bin/sleep 20
+  if [ -e "$STUB_DIR/tar_fails_$vol" ]; then
+    echo "half" >"$out/$vol.tgz"
+    echo "tar: /out/$vol.tgz: Wrote only 4096 of 10240 bytes" >&2
+    exit 2
+  fi
+  : >"$out/$vol.tgz"
+  [ -e "$STUB_DIR/tar_empty_$vol" ] || echo "archive of $vol" >"$out/$vol.tgz"
+  ;;
 compose)
   file=""
   prev=""
@@ -116,11 +144,15 @@ compose)
     # docker compose ... exec -T postgres pg_dumpall ...: the dump goes to stdout.
     case " $* " in
     *" pg_dumpall "*)
-      if [ -e "$STUB_DIR/dump_fails" ]; then
+      [ ! -e "$STUB_DIR/pg_dumpall_hangs" ] || exec /bin/sleep 20
+      [ ! -e "$STUB_DIR/pg_dumpall_empty" ] || exit 0
+      printf -- '-- fake dump of every database\n'
+      if [ -e "$STUB_DIR/pg_dumpall_fails" ]; then
         echo "pg_dumpall: error: connection to server failed" >&2
         exit 1
       fi
-      [ -e "$STUB_DIR/dump_empty" ] || printf -- '-- fake dump of every database\n'
+      [ -e "$STUB_DIR/pg_dumpall_cut" ] ||
+        printf -- '--\n-- PostgreSQL database cluster dump complete\n--\n\n'
       ;;
     *" manage.py loaddata "*)
       if [ -e "$STUB_DIR/seed_fails" ]; then
@@ -141,6 +173,14 @@ compose)
       echo "Error response from daemon: Get https://docker.underdark.nl/v2/: net/http: TLS handshake timeout" >&2
       exit 1
     fi
+    ;;
+  *" up "*" --no-recreate "*" postgres "*)
+    # PostgreSQL alone, for the snapshot; the rest stays as it is.
+    if [ -e "$STUB_DIR/pg_up_fails" ]; then
+      echo "container openkat-postgres-1 is unhealthy" >&2
+      exit 1
+    fi
+    rm -f "$STUB_DIR/stopped_postgres" "$STUB_DIR/ps_state_postgres"
     ;;
   *" up "*)
     if [ -e "$STUB_DIR/up_prints_secret" ]; then
@@ -170,7 +210,11 @@ compose)
     if [ -e "$heals" ]; then rm -f "$STUB_DIR/ps_health" "$STUB_DIR"/ps_health_* "$STUB_DIR"/ps_state_*; fi
     ;;
   *" stop "*)
-    if [ -e "$STUB_DIR/stop_fails" ]; then
+    if [ -e "$STUB_DIR/stop_fails" ] || [ -e "$STUB_DIR/stop_fails_$rel" ]; then
+      echo "Error response from daemon: cannot stop container" >&2
+      exit 1
+    fi
+    if [ -e "$STUB_DIR/stop_fails_postgres" ] && [ "$a" = postgres ]; then
       echo "Error response from daemon: cannot stop container" >&2
       exit 1
     fi
@@ -206,6 +250,8 @@ compose)
     for s in $(services "$f"); do
       present "$s" || continue
       state=$(state_of "$s")
+      # Without -a, as Compose: only what runs.
+      case " $* " in *" -a "*) ;; *) [ "$state" = running ] || continue ;; esac
       health=""
       if printf '%s\n' "$hc" | grep -qxF "$s"; then
         health=$(cat "$STUB_DIR/ps_health_$s" 2>/dev/null || cat "$STUB_DIR/ps_health" 2>/dev/null || echo healthy)

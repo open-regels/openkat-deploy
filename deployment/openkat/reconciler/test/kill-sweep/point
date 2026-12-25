@@ -1,0 +1,55 @@
+#!/bin/sh
+# point <template> <n> [release]: one point of kill-sweep.bats. In a copy of
+# <template> (opt/ and stub/), kill a run before its <n>th call of docker, jq, mv
+# or rm, run the script four more times undisturbed, and check that OpenKAT is up
+# and nothing of the snapshot is left over; with [release], that this one runs.
+# With <n> 0 nothing is killed, and the number of calls is printed.
+# Prints a line and fails when something is wrong. Needs $SCRIPT and $STUBS.
+set -eu
+template=$1
+n=$2
+want=${3:-}
+here=$(cd "$(dirname "$0")" && pwd)
+dir=$template-$n
+rm -rf "$dir"
+cp -a "$template" "$dir"
+mkdir "$dir/bin" "$dir/kill"
+for c in docker jq mv rm; do ln -s "$here/wrapper" "$dir/bin/$c"; done
+
+export STUB_DIR="$dir/stub" OKAT_ROOT="$dir/opt" OKAT_STATUS_FILE="$dir/www/status.json"
+export OKAT_INSTALLED_RECONCILER="$SCRIPT" KILL_DIR="$dir/kill" KILL_AT="$n"
+export REAL_PATH="$STUBS:$PATH"
+# The docker stub keeps the path of the file that is up.
+[ ! -f "$STUB_DIR/last_compose" ] || echo "$STUB_DIR/up_compose" >"$STUB_DIR/last_compose"
+
+fail() {
+  echo "point $n, before: $(cat "$KILL_DIR/killed" 2>/dev/null || echo nothing)"
+  echo "  $*"
+  echo "  state: $(jq -c '[.state, .running.release, .down, .snapshot_busy, .snapshot_cut, .last_attempt.error]' "$OKAT_ROOT/state.json")"
+  exit 1
+}
+
+rc=0
+# shellcheck disable=SC2016 # for the inner sh, which becomes the script
+PATH="$dir/bin:$REAL_PATH" sh -c 'echo $$ >"$KILL_DIR/pid"; exec sh "$SCRIPT"' >"$dir/log" 2>&1 || rc=$?
+if [ "$n" -eq 0 ]; then
+  [ "$rc" -eq 0 ] || fail "exit $rc"
+  cat "$KILL_DIR/count"
+  exit 0
+fi
+[ -e "$KILL_DIR/killed" ] && [ "$rc" -eq 137 ] || fail "the run was not killed: exit $rc"
+flock "$OKAT_ROOT/reconcile.lock" true # what the killed run started has ended
+
+for _ in 1 2 3 4; do
+  PATH="$REAL_PATH" sh "$SCRIPT" >>"$dir/log" 2>&1 || fail "a later run failed: exit $?"
+done
+stopped=$(find "$STUB_DIR" -name 'stopped_*' | wc -l)
+[ "$stopped" -eq 0 ] || fail "$stopped services are stopped"
+[ -s "$STUB_DIR/last_up" ] || fail "no release is up"
+jq -e '.snapshot_busy == null' "$OKAT_ROOT/state.json" >/dev/null || fail "the marker is still there"
+jq -e '.down == null' "$OKAT_ROOT/state.json" >/dev/null || fail "it still says that OpenKAT is down"
+[ ! -e "$OKAT_ROOT/backups/.incomplete" ] || fail "half a snapshot is left"
+up=$(cat "$STUB_DIR/last_up")
+[ "$(jq -r .running.release "$OKAT_ROOT/state.json")" = "$up" ] || fail "release $up is up, and not recorded as running"
+[ -z "$want" ] || [ "$up" = "$want" ] || fail "release $up is up, not $want"
+rm -rf "$dir"

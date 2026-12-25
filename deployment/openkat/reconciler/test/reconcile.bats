@@ -12,6 +12,8 @@
 #                            content as Compose prints a broken .env line
 #   stop_fails               `docker compose ... stop` fails; otherwise the
 #                            services it names have exited until the next `up`
+#   stop_fails_<release>     the same, with the file of <release> only
+#   stop_fails_postgres      the same, for PostgreSQL alone
 #   stop_misses              `docker compose ... stop` succeeds, but everything
 #                            still runs
 #   pull_fails_<release>     `docker compose ... pull` for <release> fails
@@ -22,9 +24,18 @@
 #   ps_state_<service>       the state it reports for a service (default running)
 #   ps_state_<service>_<release>  the same, while <release> is the one brought up
 #   ps_missing_<service>     the service has no container
-#   dump_fails, dump_empty   `docker compose ... exec ... pg_dumpall` fails, or
-#                            writes nothing; it also fails when the service has
-#                            no container or does not run
+#   pg_dumpall_fails, pg_dumpall_empty, pg_dumpall_cut
+#                            `docker compose ... exec ... pg_dumpall` fails
+#                            halfway, writes nothing, or succeeds without its last
+#                            lines; it also fails when the service has no
+#                            container or does not run
+#   pg_up_fails              PostgreSQL alone does not come up for the snapshot
+#   tar_fails_<volume>, tar_empty_<volume>
+#                            the archive container of that volume fails halfway,
+#                            or writes nothing
+#   pg_dumpall_hangs, tar_hangs_<volume>
+#                            the dump, or that archive container, does not end
+#   volume_missing_<volume>  the volume openkat_<volume> does not exist
 #   config_fails             `docker compose ... config --services` fails
 #   image_digest_<service>   the repo digest the image of the service's
 #                            container reports (default: the image pinned in
@@ -83,7 +94,7 @@ setup() {
   export OKAT_STATUS_FILE="$BATS_TEST_TMPDIR/www/deploy-status.json"
   export OKAT_INSTALLED_RECONCILER="$SCRIPT"
   unset OKAT_BRANCH OKAT_BASE_URL OKAT_HEALTH_TIMEOUT OKAT_KEEP_SNAPSHOTS
-  unset OKAT_VERIFY_TRIES OKAT_LOCK_WAIT
+  unset OKAT_VERIFY_TRIES OKAT_LOCK_WAIT OKAT_DUMP_TIMEOUT OKAT_ARCHIVE_TIMEOUT
   STATUS="$OKAT_STATUS_FILE"
   mkdir -p "$OKAT_ROOT"
   printf 'POSTGRES_PASSWORD=SECRET-MARKER-1\nBYTES_PASSWORD=SECRET-MARKER-2\n' >"$OKAT_ROOT/.env"
@@ -210,8 +221,12 @@ reconcile() { sh "$SCRIPT" "$@"; }
 st() { jq -r "$@" "$STATUS"; }
 state() { jq -r "$@" "$OKAT_ROOT/state.json"; }
 calls() { cat "$STUB_DIR/calls.log" 2>/dev/null || true; }
-ups() { calls | grep '^docker compose .* up ' || true; }
+# ups: of a release; the snapshot's `up` of PostgreSQL alone is not one.
+ups() { calls | grep '^docker compose .* up ' | grep -v -- ' --no-recreate ' || true; }
 dumps() { calls | grep '^docker compose .* exec .*pg_dumpall' || true; }
+archives() { calls | grep '^docker run ' || true; }
+# snapshots: the names in backups/, one per line, whatever they are.
+snapshots() { ls -A "$OKAT_ROOT/backups"; }
 stops() { calls | grep '^docker compose .* stop' || true; }
 seeds() { calls | grep '^docker compose .* loaddata ' || true; }
 asks() { calls | grep -c '^curl ' || true; }
@@ -482,91 +497,735 @@ digest() { printf "$1%.0s" $(seq 64); }
   [ "$status" -eq 2 ]
   OKAT_KEEP_SNAPSHOTS=five run reconcile
   [ "$status" -eq 2 ]
+  OKAT_DUMP_TIMEOUT=long run reconcile
+  [ "$status" -eq 2 ]
+  OKAT_ARCHIVE_TIMEOUT= run reconcile
+  [ "$status" -ne 2 ] # empty: the default
 }
 
-@test "an image change dumps first, then brings the release up" {
-  deploy first
-  clear_calls
-  write_compose "$OK_REF2" "" second
-  push second
-  run reconcile
-  [ "$status" -eq 0 ]
-  [ "$(st .running.release)" = "$REL" ]
-  dump_line=$(calls | grep -n 'pg_dumpall' | cut -d: -f1)
-  up_line=$(calls | grep -n ' up ' | cut -d: -f1)
-  [ -n "$dump_line" ] && [ -n "$up_line" ] && [ "$dump_line" -lt "$up_line" ]
-  f="$OKAT_ROOT/backups/$(st .last_backup.file)"
-  [ -s "$f" ]
-  [ "$(stat -c %a "$f")" = 600 ]
+# --- The snapshot before other images ---
+
+# complete <snapshot>: a directory with the three files, none empty, for its owner.
+complete() {
+  local d="$OKAT_ROOT/backups/$1"
+  [[ "$1" =~ ^pre-[0-9a-f]{12}-[0-9]{8}T[0-9]{6}Z$ ]]
+  [ "$(ls -A "$d" | tr '\n' ' ')" = "bytes-data.tgz postgres.sql xtdb-data.tgz " ]
+  [ -s "$d/postgres.sql" ]; [ -s "$d/xtdb-data.tgz" ]; [ -s "$d/bytes-data.tgz" ]
+  [ "$(stat -c %a "$d")" = 700 ]
+  [ "$(stat -c %a "$d/postgres.sql")" = 600 ]
   [ "$(stat -c %a "$OKAT_ROOT/backups")" = 700 ]
 }
 
-@test "a change without an image change takes no dump" {
+# steps: the calls that change something, in order, in short.
+steps() {
+  calls | sed -n '
+    s/^docker compose .* pull .*/pull/p
+    s/^docker compose .* stop postgres$/stop-postgres/p; t
+    s/^docker compose .* stop .*/stop-others/p
+    s/^docker compose .* up .* --no-recreate .* postgres$/up-postgres/p; t
+    s/^docker compose .* up .*/up/p
+    s/^docker compose .* pg_dumpall .*/dump/p
+    s/^docker run .* openkat_\([a-z-]*\):.*/\1/p' | tr '\n' ' '
+}
+
+# next_images: push a change with other OpenKAT images on top of a release that
+# runs; sets $FIRST to the latter.
+next_images() {
+  deploy first
+  FIRST=$REL
+  write_compose "$OK_REF2" "" second
+  push second
+  clear_calls
+}
+
+@test "a release with an image change stops every service but postgres, dumps, stops postgres, archives xtdb-data and bytes-data, then deploys" {
+  next_images
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$REL" ]
+  [ "$(steps)" = "pull stop-others up-postgres dump stop-postgres xtdb-data bytes-data up " ]
+  # With the file of what runs, not that of the new release.
+  c="docker compose -p openkat -f $OKAT_ROOT/releases/$FIRST/compose.yml --env-file $OKAT_ROOT/.env"
+  [ "$(stops | head -n 1)" = "$c stop $(echo "$SERVICES" | sed 's/ postgres / /')" ]
+  [ "$(stops | tail -n 1)" = "$c stop postgres" ]
+  [ "$(dumps)" = "$c exec -T postgres sh -c pg_dumpall -U \"\$POSTGRES_USER\"" ]
+  [ "$(state .last_backup.snapshot)" = "$(snapshots)" ]
+  [[ "$(snapshots)" == "pre-$REL-"* ]]
+  complete "$(snapshots)"
+  [ ! -e "$OKAT_ROOT/hold" ]
+}
+
+@test "a release without an image change takes no snapshot" {
   deploy first
   clear_calls
   write_compose "" "" second
   set_image caddy "caddy:2.11.9-alpine@sha256:$(digest c)"
   set_image rabbitmq "rabbitmq:3.12-management@sha256:$(digest d)"
   deploy second
-  [ "$(ups | wc -l)" -eq 1 ]
-  [ -z "$(dumps)" ]
+  [ "$(steps)" = "pull up " ]
+  [ -z "$(snapshots)" ]
   [ "$(st .last_backup)" = null ]
 }
 
-@test "a failed dump stops the deploy" {
-  deploy first
-  first=$REL
-  touch "$STUB_DIR/dump_fails"
-  clear_calls
-  write_compose "$OK_REF2" "" second
-  push second
-  run reconcile
-  [ "$status" -eq 0 ]
-  [ -z "$(ups)" ]
-  [ "$(st .state)" = failed ]
-  [ "$(st .running.release)" = "$first" ]
-  case "$(st .last_attempt.error)" in *dump*) ;; *) false ;; esac
-}
-
-@test "a dump of a PostgreSQL that does not run fails, and stops the deploy" {
-  deploy first
-  first=$REL
-  echo exited >"$STUB_DIR/ps_state_postgres"
-  clear_calls
-  write_compose "$OK_REF2" "" second
-  push second
+@test "no snapshot before the first release has run" {
+  push first
+  touch "$STUB_DIR/up_fails_$REL"
   reconcile
-  [ "$(dumps | wc -l)" -eq 1 ]
-  [ -z "$(ups)" ]
   [ "$(st .state)" = failed ]
-  [ "$(st .running.release)" = "$first" ]
-  [[ "$(st .last_attempt.error)" == *"database dump failed"* ]]
-  [ -z "$(find "$OKAT_ROOT/backups" -type f)" ]
-}
-
-@test "an empty dump stops the deploy" {
-  deploy first
-  first=$REL
-  touch "$STUB_DIR/dump_empty"
-  clear_calls
   write_compose "$OK_REF2" "" second
-  push second
-  run reconcile
-  [ -z "$(ups)" ]
-  [ "$(st .state)" = failed ]
-  [ "$(st .running.release)" = "$first" ]
-  case "$(st .last_attempt.error)" in *dump*) ;; *) false ;; esac
-  [ -z "$(find "$OKAT_ROOT/backups" -type f -size 0)" ]
+  deploy second
+  [ "$(steps)" = "pull up pull up " ]
+  [ -z "$(snapshots)" ]
 }
 
-@test "only the newest five dumps are kept" {
+@test "the archive container uses the pinned postgres image and mounts the volume read-only" {
+  next_images
+  reconcile
+  [ "$(archives | wc -l)" -eq 2 ]
+  while read -r v line; do
+    [ "$line" = "docker run --rm --name openkat-snapshot --network none -v openkat_$v:/v:ro -v $OKAT_ROOT/backups/.incomplete:/out $PG_REF tar -C /v -czf /out/$v.tgz ." ]
+  done < <(archives | sed 's/.*openkat_\([a-z-]*\):.*/\1 &/')
+}
+
+@test "a new PostgreSQL image does not touch the data before the snapshot is taken" {
+  deploy first
+  write_compose "" "$PG_MAJOR" second
+  clear_calls
+  deploy second
+  [ "$(archives | grep -c " $PG_REF tar ")" -eq 2 ]
+  calls | grep -- ' --no-recreate ' | grep -q "releases/$(st .previous.release)/compose.yml"
+}
+
+# snapshot_failed <text>: this run's snapshot failed for that reason; the running
+# release is back, nothing is deployed and nothing half remains.
+snapshot_failed() {
+  [ "$(st .state)" = failed ]
+  [ "$(st .running.release)" = "$FIRST" ]
+  [ "$(st .last_attempt.release)" = "$REL" ]
+  [ "$(st .last_attempt.result)" = snapshot-failed ]
+  [[ "$(st .last_attempt.error)" == *"$1"* ]]
+  [[ "$(st .warning)" == *"$1"*"release $FIRST runs"* ]]
+  [ "$(state '.failed | length')" -eq 0 ]
+  [ "$(state .migration_risk)" = null ]
+  [ "$(st .last_backup)" = null ]
+  [ -z "$(snapshots)" ]
+  [[ "$(head -n 1 "$OKAT_ROOT/hold")" == "the snapshot before release $REL failed: "*"$1"*"release $FIRST runs"* ]]
+  [[ "$(st .last_attempt.error)" == *"release $FIRST runs"* ]]
+  [ "$(state .snapshot_busy)" = null ]
+  [ "$(state .down)" = null ]
+}
+
+# says_down: this run and every later one say that OpenKAT is down, in the state
+# and the warning, and start nothing; the hold file and last_attempt say it too.
+says_down() {
+  for _ in 1 2 3; do
+    [ "$(st .state)" = broken ]
+    [[ "$(st .warning)" == *"OpenKAT is down"* ]]
+    [[ "$(st .hold_reason)" == *"OpenKAT is down"* ]]
+    [[ "$(st .last_attempt.error)" == *"OpenKAT is down"* ]]
+    clear_calls
+    reconcile
+    [ -z "$(steps)" ]
+  done
+  [[ "$(head -n 1 "$OKAT_ROOT/hold")" == *"OpenKAT is down"* ]]
+  absent -q "to try again" "$OKAT_ROOT/hold"
+}
+# back_up: the last thing done was one `up` of the running release.
+back_up() {
+  [ "$(ups | wc -l)" -eq 1 ]
+  ups | grep -q "releases/$FIRST/compose.yml"
+  [[ "$(steps)" == *" up " ]]
+}
+
+@test "a failed or empty dump brings the running release back up and deploys nothing" {
+  next_images
+  for how in fails empty cut; do
+    touch "$STUB_DIR/pg_dumpall_$how"
+    clear_calls
+    reconcile
+    case $how in
+    fails) snapshot_failed "database dump failed" ;;
+    empty) snapshot_failed "database dump is empty" ;;
+    cut) snapshot_failed "database dump is not complete" ;;
+    esac
+    back_up
+    [ -z "$(archives)" ]
+    rm "$STUB_DIR/pg_dumpall_$how" "$OKAT_ROOT/hold"
+  done
+}
+
+@test "a failed archive of xtdb-data does the same" {
+  next_images
+  touch "$STUB_DIR/tar_fails_xtdb-data"
+  reconcile
+  snapshot_failed "archive of xtdb-data failed"
+  back_up
+}
+
+@test "a failed or empty archive of bytes-data does the same" {
+  next_images
+  for how in fails empty; do
+    touch "$STUB_DIR/tar_${how}_bytes-data"
+    clear_calls
+    reconcile
+    snapshot_failed "bytes-data"
+    back_up
+    rm "$STUB_DIR/tar_${how}_bytes-data" "$OKAT_ROOT/hold"
+  done
+}
+
+@test "a missing volume fails the snapshot before anything is stopped or started" {
+  next_images
+  for v in xtdb-data bytes-data postgres-data; do
+    touch "$STUB_DIR/volume_missing_$v"
+    clear_calls
+    reconcile
+    snapshot_failed "volume openkat_$v"
+    [ "$(steps)" = "pull " ]
+    rm "$STUB_DIR/volume_missing_$v" "$OKAT_ROOT/hold"
+  done
+}
+
+@test "a service that does not stop, or a PostgreSQL that does not come up or stop, fails the snapshot" {
+  next_images
+  touch "$STUB_DIR/stop_misses"
+  reconcile
+  snapshot_failed "still running"
+  back_up
+  [ -z "$(dumps)" ]
+  rm "$STUB_DIR/stop_misses" "$OKAT_ROOT/hold"
+  touch "$STUB_DIR/stop_fails"
+  clear_calls
+  reconcile
+  snapshot_failed "stopping the services"
+  [ -z "$(dumps)" ]
+  rm "$STUB_DIR/stop_fails" "$OKAT_ROOT/hold"
+  touch "$STUB_DIR/pg_up_fails"
+  clear_calls
+  reconcile
+  snapshot_failed "PostgreSQL did not come up"
+  back_up
+  rm "$STUB_DIR/pg_up_fails" "$OKAT_ROOT/hold"
+  touch "$STUB_DIR/stop_fails_postgres"
+  clear_calls
+  reconcile
+  snapshot_failed "stopping PostgreSQL failed"
+  back_up
+  [ -z "$(archives)" ]
+}
+
+@test "a dump or an archive that does not end is cut off, and fails the snapshot" {
+  next_images
+  export OKAT_DUMP_TIMEOUT=1 OKAT_ARCHIVE_TIMEOUT=1
+  touch "$STUB_DIR/pg_dumpall_hangs"
+  reconcile
+  snapshot_failed "database dump failed or took longer than 1 seconds"
+  back_up
+  rm "$STUB_DIR/pg_dumpall_hangs" "$OKAT_ROOT/hold"
+  touch "$STUB_DIR/tar_hangs_bytes-data"
+  clear_calls
+  reconcile
+  snapshot_failed "archive of bytes-data failed or took longer than 1 seconds"
+  back_up
+  # The end of the client does not end the container.
+  calls | sed '1,/^docker run .*bytes-data/d' | grep -qx 'docker rm -f openkat-snapshot'
+}
+
+@test "an archive container that was left behind is removed before each archive" {
+  next_images
+  reconcile
+  [ "$(calls | grep -B1 '^docker run ' | grep -cx 'docker rm -f openkat-snapshot')" -eq 2 ]
+}
+
+@test "a disk with less room than the last snapshot took fails before anything is stopped" {
+  next_images
+  reconcile
+  [ "$(st .state)" = running ]
+  FIRST=$REL
+  kept=$(state .last_backup.snapshot)
+  mkdir "$BATS_TEST_TMPDIR/bin"
+  printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/x 9 9 1 99%%%% /"\n' >"$BATS_TEST_TMPDIR/bin/df"
+  chmod +x "$BATS_TEST_TMPDIR/bin/df"
+  write_compose "$OK_REF2" "$PG_MINOR" third
+  push third
+  clear_calls
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" reconcile
+  [ "$(steps)" = "pull " ]
+  [ "$(st .state)" = failed ]
+  [ "$(st .last_attempt.result)" = snapshot-failed ]
+  [[ "$(st .last_attempt.error)" == *"not enough room"*"release $FIRST runs"* ]]
+  [ "$(snapshots)" = "$kept" ]
+  rm "$OKAT_ROOT/hold"
+  reconcile
+  [ "$(st .state)" = running ]
+}
+
+@test "the reason of a failed snapshot is kept when the disk is full" {
+  next_images
+  touch "$STUB_DIR/pg_dumpall_fails"
+  mkdir "$BATS_TEST_TMPDIR/bin"
+  printf '#!/bin/sh\ncase "$*" in *pg_dumpall*) for d in "%s"/.run.*; do ln -sf /dev/full "$d/msg"; done ;; esac\nexec "%s" "$@"\n' \
+    "$OKAT_ROOT" "$SRC/test/stubs/docker" >"$BATS_TEST_TMPDIR/bin/docker"
+  chmod +x "$BATS_TEST_TMPDIR/bin/docker"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" reconcile
+  snapshot_failed "database dump failed"
+  back_up
+}
+
+@test "after a failed snapshot OpenKAT is not stopped again until a person removes the hold file" {
+  next_images
+  touch "$STUB_DIR/pg_dumpall_fails"
+  reconcile
+  clear_calls
+  for _ in 1 2; do
+    reconcile
+    [ "$(st .state)" = held ]
+    [[ "$(st .hold_reason)" == "the snapshot before release $REL failed: "* ]]
+    [ "$(st .last_attempt.result)" = snapshot-failed ]
+  done
+  [ -z "$(steps)" ]
+  rm "$OKAT_ROOT/hold" "$STUB_DIR/pg_dumpall_fails"
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$REL" ]
+  complete "$(snapshots)"
+}
+
+@test "a failed snapshot whose running release does not come back is broken, and says that OpenKAT is down" {
+  next_images
+  touch "$STUB_DIR/tar_fails_xtdb-data" "$STUB_DIR/up_fails_$FIRST"
+  reconcile
+  [ "$(st .state)" = broken ]
+  [[ "$(st .warning)" == *"OpenKAT is down"*"compose up of $FIRST failed"* ]]
+  [[ "$(st .warning)" == *"archive of xtdb-data failed"* ]]
+  [ "$(st .running)" = null ]
+  [ "$(st .previous.release)" = "$FIRST" ]
+  [ "$(st .last_attempt.result)" = snapshot-failed ]
+  [ -e "$OKAT_ROOT/hold" ]
+  # Also when it comes up but is not healthy.
+  rm "$OKAT_ROOT/hold" "$STUB_DIR/up_fails_$FIRST"
+  echo unhealthy >"$STUB_DIR/ps_health"
+  reconcile
+  [ "$(st .state)" = broken ]
+  [[ "$(st .warning)" == *"OpenKAT is down"* ]]
+  # The next attempt still snapshots, and what runs again is recorded again.
+  rm "$OKAT_ROOT/hold" "$STUB_DIR/ps_health"
+  reconcile
+  [ "$(st .state)" = failed ]
+  [ "$(st .running.release)" = "$FIRST" ]
+  rm "$OKAT_ROOT/hold" "$STUB_DIR/tar_fails_xtdb-data"
+  clear_calls
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$REL" ]
+  [ "$(archives | wc -l)" -eq 2 ]
+}
+
+@test "a running release that comes back open after a failed snapshot is stopped" {
+  next_images
+  touch "$STUB_DIR/pg_dumpall_fails"
+  echo 200 >"$STUB_DIR/crisis_status"
+  reconcile
+  [ "$(st .state)" = broken ]
+  [[ "$(st .warning)" == *"the site was open and has been stopped"* ]]
+  [ -e "$STUB_DIR/stopped_rocky" ] && [ -e "$STUB_DIR/stopped_caddy" ]
+  stops | tail -n 1 | grep -q "releases/$FIRST/compose.yml"
+  [[ "$(cat "$OKAT_ROOT/hold")" == "the snapshot before release $REL failed: "*"answered 200 without a session"* ]]
+  rm "$STUB_DIR/crisis_status"
+  says_down
+}
+
+@test "while OpenKAT is down after a failed snapshot every run says so, until it runs again" {
+  next_images
+  touch "$STUB_DIR/tar_fails_xtdb-data" "$STUB_DIR/up_fails_$FIRST"
+  reconcile
+  says_down
+  # A failed fetch changes nothing about that.
+  mv "$OKAT_REPO_URL" "$OKAT_REPO_URL.away"
+  reconcile
+  [ "$(st .state)" = broken ]
+  [[ "$(st .warning)" == *"fetch of main"* ]]
+  [[ "$(st .warning)" == *"OpenKAT is down"* ]]
+  mv "$OKAT_REPO_URL.away" "$OKAT_REPO_URL"
+  # A person brings it up: only the hold is left.
+  by_hand "$FIRST"
+  reconcile
+  [ "$(st .state)" = held ]
+  [ "$(st .warning)" = null ]
+  [ "$(state .down)" = null ]
+}
+
+@test "without the hold file the run after broken tries again, and recovers" {
+  next_images
+  touch "$STUB_DIR/tar_fails_xtdb-data" "$STUB_DIR/up_fails_$FIRST"
+  reconcile
+  rm "$OKAT_ROOT/hold" "$STUB_DIR/tar_fails_xtdb-data"
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$REL" ]
+  [ "$(st .warning)" = null ]
+  [ "$(state .down)" = null ]
+}
+
+@test "a snapshot starts from a stopped PostgreSQL, and from a stack that is stopped as a whole" {
+  next_images
+  touch "$STUB_DIR/stopped_postgres"
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$REL" ]
+  complete "$(state .last_backup.snapshot)"
+  write_compose "" "$PG_MINOR" third
+  push third
+  for s in $SERVICES; do touch "$STUB_DIR/stopped_$s"; done
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$REL" ]
+  complete "$(state .last_backup.snapshot)"
+}
+
+# killed_at <text>: a run that is killed (-9) when a docker call holds that text,
+# before the call does anything but leave a half file.
+killed_at() {
+  mkdir -p "$BATS_TEST_TMPDIR/kill"
+  # The parent is the script, or `timeout` in between.
+  printf '#!/bin/sh\ncase " $* " in *"%s"*) [ ! -d "%s" ] || echo half >"$OKAT_ROOT/backups/.incomplete/xtdb-data.tgz"
+p=$PPID; [ "$(ps -o comm= -p $p)" != timeout ] || p=$(ps -o ppid= -p $p); kill -9 $p; exit 1 ;; esac\nexec "%s" "$@"\n' \
+    "$1" "$OKAT_ROOT/backups/.incomplete" "$SRC/test/stubs/docker" >"$BATS_TEST_TMPDIR/kill/docker"
+  chmod +x "$BATS_TEST_TMPDIR/kill/docker"
+  PATH="$BATS_TEST_TMPDIR/kill:$PATH" run reconcile
+  [ "$status" -eq 137 ]
+}
+
+# all_up: nothing of the stack is stopped.
+all_up() { [ -z "$(find "$STUB_DIR" -name 'stopped_*')" ]; }
+
+# old_release_back: this run did nothing but bring the release that ran back.
+old_release_back() {
+  all_up
+  [ "$(st .state)" = waiting ]
+  [ "$(st .running.release)" = "$FIRST" ]
+  [[ "$(st .warning)" == *"the snapshot before release $REL was cut off; release $FIRST runs"* ]]
+  [ ! -e "$OKAT_ROOT/hold" ]
+  [ "$(state .snapshot_busy)" = null ]
+}
+
+@test "a run killed during the snapshot leaves nothing that looks like one, the next brings the old release back, and the one after it finishes" {
+  next_images
+  killed_at openkat_xtdb-data:
+  [ "$(snapshots)" = .incomplete ]
+  [ "$(state .last_backup)" = null ]
+  [ -e "$STUB_DIR/stopped_postgres" ] && [ -e "$STUB_DIR/stopped_rocky" ]
+  [ "$(state .snapshot_busy.release)" = "$REL" ]
+  clear_calls
+  reconcile
+  # The archive container of the killed run may still write.
+  [ "$(calls | grep -c '^docker rm -f openkat-snapshot$')" -eq 1 ]
+  [ "$(steps)" = "up " ]
+  old_release_back
+  [ -z "$(snapshots)" ]
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$REL" ]
+  [ "$(snapshots)" = "$(state .last_backup.snapshot)" ]
+  complete "$(snapshots)"
+  [ "$(state '.snapshot_busy, .snapshot_cut')" = "$(printf 'null\nnull')" ]
+}
+
+@test "a snapshot that is cut off twice: the old release is brought back, then held" {
+  next_images
+  killed_at openkat_xtdb-data:
+  reconcile
+  old_release_back
+  killed_at openkat_xtdb-data:
+  clear_calls
+  reconcile
+  all_up
+  [ "$(steps)" = "up " ]
+  [ "$(st .state)" = failed ]
+  [ "$(st .running.release)" = "$FIRST" ]
+  [ "$(st .last_attempt.result)" = snapshot-failed ]
+  [ "$(st .last_attempt.release)" = "$REL" ]
+  [[ "$(head -n 1 "$OKAT_ROOT/hold")" == "the snapshot before release $REL was cut off twice; release $FIRST runs"* ]]
+  [ "$(state '.failed | length')" -eq 0 ]
+  reconcile
+  [ "$(st .state)" = held ]
+  # Without the hold it starts counting anew.
+  rm "$OKAT_ROOT/hold"
+  killed_at openkat_xtdb-data:
+  reconcile
+  old_release_back
+}
+
+@test "cut off, and the old release does not come back: broken, and the next run tries again" {
+  next_images
+  killed_at openkat_xtdb-data:
+  touch "$STUB_DIR/up_fails_$FIRST"
+  reconcile
+  [ "$(st .state)" = broken ]
+  [[ "$(st .warning)" == *"was cut off; OpenKAT is down, release $FIRST did not come back: compose up of $FIRST failed"* ]]
+  [ ! -e "$OKAT_ROOT/hold" ]
+  # The state stays while the fetch fails.
+  mv "$OKAT_REPO_URL" "$OKAT_REPO_URL.away"
+  reconcile
+  [ "$(st .state)" = broken ]
+  [[ "$(st .warning)" == *"OpenKAT is down"* ]]
+  mv "$OKAT_REPO_URL.away" "$OKAT_REPO_URL"
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$REL" ]
+  [ "$(st .warning)" = null ]
+}
+
+# cut_off_and_down: the old release did not come back after a cut-off.
+cut_off_and_down() {
+  next_images
+  killed_at openkat_xtdb-data:
+  touch "$STUB_DIR/up_fails_$FIRST"
+  reconcile
+  [ "$(st .state)" = broken ]
+  [ ! -e "$OKAT_ROOT/hold" ]
+}
+
+@test "the old release did not come back after a cut-off: every run tries again, before the fetch and the pull" {
+  cut_off_and_down
+  # It keeps failing, while the new release cannot be pulled.
+  touch "$STUB_DIR/pull_fails_$REL"
+  clear_calls
+  reconcile
+  [ "$(ups | wc -l)" -eq 1 ]
+  [ "$(st .state)" = broken ]
+  [[ "$(st .warning)" == *"OpenKAT is down, release $FIRST did not come back"* ]]
+  # Then it succeeds, while the fetch fails.
+  rm "$STUB_DIR/up_fails_$FIRST"
+  mv "$OKAT_REPO_URL" "$OKAT_REPO_URL.away"
+  reconcile
+  all_up
+  [ "$(st .state)" = waiting ]
+  [ "$(st .running.release)" = "$FIRST" ]
+  [[ "$(st .warning)" == *"release $FIRST runs again"* ]]
+  [ "$(state .down)" = null ]
+  mv "$OKAT_REPO_URL.away" "$OKAT_REPO_URL"
+  # From here on it is kept healthy as any running release.
+  clear_calls
+  reconcile
+  [ "$(st .state)" = waiting ]
+  [ "$(st .running.release)" = "$FIRST" ]
+  [[ "$(st .warning)" == "pull of"* ]]
+  all_up
+  rm "$STUB_DIR/pull_fails_$REL"
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$REL" ]
+}
+
+@test "a person brought the old release back without a hold file: nothing says that OpenKAT is down" {
+  cut_off_and_down
+  touch "$STUB_DIR/pull_fails_$REL"
+  by_hand "$FIRST"
+  clear_calls
+  reconcile
+  [ -z "$(ups)" ]
+  [ "$(st .state)" = waiting ]
+  [ "$(st .running.release)" = "$FIRST" ]
+  [[ "$(st .warning)" == "pull of"* ]]
+  [[ "$(st .warning)" != *"is down"* ]]
+  [ "$(state .down)" = null ]
+}
+
+@test "the old release is not brought back while a volume is missing" {
+  cut_off_and_down
+  rm "$STUB_DIR/up_fails_$FIRST"
+  touch "$STUB_DIR/volume_missing_xtdb-data" "$STUB_DIR/pull_fails_$REL"
+  clear_calls
+  reconcile
+  [ -z "$(ups)" ]
+  [ "$(st .state)" = broken ]
+  [[ "$(st .warning)" == *"OpenKAT is down"*"volume openkat_xtdb-data"* ]]
+}
+
+@test "the old release comes back open on a later run: stopped and held at once" {
+  cut_off_and_down
+  rm "$STUB_DIR/up_fails_$FIRST"
+  opened
+  clear_calls
+  reconcile
+  [ "$(st .state)" = broken ]
+  [[ "$(st .warning)" == *"$STOPPED"* ]]
+  [ -e "$OKAT_ROOT/hold" ]
+  [ "$(steps)" = "up stop-others " ]
+}
+
+@test "cut off twice, and the old release does not come back: broken and held" {
+  next_images
+  killed_at openkat_xtdb-data:
+  reconcile
+  killed_at openkat_xtdb-data:
+  touch "$STUB_DIR/up_fails_$FIRST"
+  reconcile
+  [[ "$(head -n 1 "$OKAT_ROOT/hold")" == "the snapshot before release $REL was cut off twice; OpenKAT is down"* ]]
+  says_down
+}
+
+@test "killed while the old release is brought back: the next run brings it back" {
+  next_images
+  touch "$STUB_DIR/pg_dumpall_fails"
+  killed_at --remove-orphans
+  [ -e "$STUB_DIR/stopped_rocky" ]
+  [ ! -e "$OKAT_ROOT/hold" ]
+  # Also when that one is killed too.
+  killed_at --remove-orphans
+  [ ! -e "$OKAT_ROOT/hold" ]
+  reconcile
+  old_release_back
+  # The retry fails in the ordinary way.
+  reconcile
+  snapshot_failed "database dump failed"
+  all_up
+}
+
+@test "cut off, then a failed fetch or no daemon: the old release still comes back" {
+  next_images
+  killed_at openkat_xtdb-data:
+  touch "$STUB_DIR/daemon_down"
+  reconcile
+  [ "$(st .state)" = broken ]
+  [[ "$(st .warning)" == *"docker daemon not reachable"* ]]
+  [[ "$(st .warning)" == *"was cut off"*"OpenKAT is down"* ]]
+  [ -z "$(ups)" ]
+  rm "$STUB_DIR/daemon_down"
+  mv "$OKAT_REPO_URL" "$OKAT_REPO_URL.away"
+  reconcile
+  old_release_back
+  reconcile
+  [ "$(st .state)" = waiting ]
+  [[ "$(st .warning)" == "fetch of main"* ]]
+  [[ "$(st .warning)" != *"is down"* ]]
+}
+
+@test "cut off, then held by a person: nothing starts, and every run says that OpenKAT is down" {
+  next_images
+  killed_at openkat_xtdb-data:
+  echo "maintenance" >"$OKAT_ROOT/hold"
+  clear_calls
+  for _ in 1 2; do
+    reconcile
+    [ "$(st .state)" = held ]
+    [ "$(st .hold_reason)" = maintenance ]
+    [[ "$(st .warning)" == *"the snapshot before release $REL was cut off: OpenKAT is down"* ]]
+  done
+  [ -z "$(steps)" ]
+  [ "$(cat "$OKAT_ROOT/hold")" = maintenance ]
+  rm "$OKAT_ROOT/hold"
+  reconcile
+  old_release_back
+}
+
+@test "cut off and held, then brought up by a person: nothing says that OpenKAT is down" {
+  next_images
+  killed_at openkat_xtdb-data:
+  echo "maintenance" >"$OKAT_ROOT/hold"
+  by_hand "$FIRST"
+  reconcile
+  [ "$(st .state)" = held ]
+  [ "$(st .warning)" = null ]
+  [ "$(state .snapshot_busy)" = null ]
+}
+
+@test "nothing is stopped when the run cannot note that it starts a snapshot" {
+  next_images
+  mkdir "$BATS_TEST_TMPDIR/bin"
+  printf '#!/bin/sh\ncase "$*" in *".snapshot_busy = {"*) exit 2 ;; esac\nexec "%s" "$@"\n' "$(command -v jq)" >"$BATS_TEST_TMPDIR/bin/jq"
+  chmod +x "$BATS_TEST_TMPDIR/bin/jq"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" reconcile
+  [ "$(steps)" = "pull " ]
+  snapshot_failed "writing state.json failed"
+}
+
+@test "the snapshot notes that it is busy before the first stop" {
+  next_images
+  mkdir "$BATS_TEST_TMPDIR/bin"
+  printf '#!/bin/sh\ncase " $* " in *" stop "*) jq -r .snapshot_busy.release "%s" >>"%s/noted" ;; esac\nexec "%s" "$@"\n' \
+    "$OKAT_ROOT/state.json" "$STUB_DIR" "$SRC/test/stubs/docker" >"$BATS_TEST_TMPDIR/bin/docker"
+  chmod +x "$BATS_TEST_TMPDIR/bin/docker"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" reconcile
+  [ "$(head -n 1 "$STUB_DIR/noted")" = "$REL" ]
+  [ "$(state .snapshot_busy)" = null ]
+}
+
+@test "a run killed during the snapshot, then main goes back: the running release comes back" {
+  next_images
+  killed_at openkat_xtdb-data:
+  write_compose
+  push back
+  [ "$REL" = "$FIRST" ]
+  reconcile
+  all_up
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$FIRST" ]
+  [ ! -e "$STUB_DIR/stopped_postgres" ] && [ ! -e "$STUB_DIR/stopped_rocky" ]
+  [ -z "$(snapshots)" ]
+}
+
+@test "a run that cannot record its snapshot or the risk deploys nothing and brings the running release back" {
+  next_images
+  mkdir "$BATS_TEST_TMPDIR/bin"
+  for what in last_backup migration_risk; do
+    cat >"$BATS_TEST_TMPDIR/bin/jq" <<EOF
+#!/bin/sh
+case "\$*" in *".$what = {"*) exit 2 ;; esac
+exec "$(command -v jq)" "\$@"
+EOF
+    chmod +x "$BATS_TEST_TMPDIR/bin/jq"
+    rm -rf "$OKAT_ROOT/hold" "$OKAT_ROOT"/backups/pre-*
+    clear_calls
+    PATH="$BATS_TEST_TMPDIR/bin:$PATH" reconcile
+    [ "$(st .state)" = failed ]
+    [ "$(st .last_attempt.result)" = snapshot-failed ]
+    [[ "$(st .last_attempt.error)" == *"writing state.json failed"* ]]
+    back_up
+  done
+}
+
+@test "only the newest five snapshots are kept, and never the one migration_risk names" {
   deploy first
   for n in 2 3 4 5 6 7; do
     write_compose "docker.underdark.nl/librekat/openkat-rocky:v1.23.0@sha256:$(digest "$n")" "" "change $n"
     deploy "change $n"
   done
-  [ "$(find "$OKAT_ROOT/backups" -type f | wc -l)" -eq 5 ]
-  [ -f "$OKAT_ROOT/backups/$(st .last_backup.file)" ]
+  [ "$(snapshots | wc -l)" -eq 5 ]
+  for s in $(snapshots); do complete "$s"; done
+  [ -d "$OKAT_ROOT/backups/$(st .last_backup.snapshot)" ]
+  # Other things in backups/ neither count nor go.
+  rm -r "$OKAT_ROOT"/backups/pre-*
+  mkdir "$OKAT_ROOT/backups/nightly"
+  write_compose "$OK_NEWER" "" "change 8"
+  push "change 8"
+  killed_after_up
+  echo unhealthy >"$STUB_DIR/ps_health" # or it would be finished as it is
+  touch "$STUB_DIR/up_heals"
+  age_snapshot
+  before=$(state .migration_risk.snapshot)
+  # One snapshot is kept, and the older one because it is named.
+  export OKAT_KEEP_SNAPSHOTS=1
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(snapshots | sort | tr '\n' ' ')" = "$(printf '%s\n' nightly "$before" "$(state .last_backup.snapshot)" | sort | tr '\n' ' ')" ]
+}
+
+@test "a failed snapshot prunes nothing" {
+  deploy first
+  write_compose "$OK_REF2" "" second
+  deploy second
+  kept=$(snapshots)
+  export OKAT_KEEP_SNAPSHOTS=1
+  write_compose "$OK_REF2" "$PG_MINOR" third
+  push third
+  touch "$STUB_DIR/tar_fails_bytes-data"
+  reconcile
+  [ "$(st .last_attempt.result)" = snapshot-failed ]
+  [ "$(snapshots)" = "$kept" ]
+  [ "$(st .last_backup.snapshot)" = "$kept" ]
 }
 
 # fail_next [rocky ref] [postgres ref] [xtdb ref]: push a change with these
@@ -601,13 +1260,13 @@ fail_next() {
   [ "$(st .running)" = null ]
   [ "$(st .previous.release)" = "$FIRST" ]
   [ -e "$OKAT_ROOT/hold" ]
-  grep -q "$(st .last_backup.file)" "$OKAT_ROOT/hold"
+  grep -q "$(st .last_backup.snapshot)" "$OKAT_ROOT/hold"
   case "$(st .warning)" in *hold*) ;; *) false ;; esac
   [ "$(state .migration_risk.images.rocky)" = "$OK_REF2" ]
 }
 
 # one_service_fails <service> <ref>: a failed deploy that changes the image of
-# this service alone takes a dump, restores nothing and holds.
+# this service alone takes a snapshot, restores nothing and holds.
 one_service_fails() {
   deploy first
   first=$REL
@@ -623,7 +1282,7 @@ one_service_fails() {
   [ "$(st .last_attempt.result)" = failed ]
   [ "$(st .running)" = null ]
   [ "$(st .previous.release)" = "$first" ]
-  grep -q "$(st .last_backup.file)" "$OKAT_ROOT/hold"
+  grep -q "$(st .last_backup.snapshot)" "$OKAT_ROOT/hold"
   [ "$(state ".migration_risk.images.$1")" = "$2" ]
 }
 
@@ -671,7 +1330,7 @@ add_service() {
   [ "$(st .running)" = null ]
   [ "$(st .previous.release)" = "$FIRST" ]
   [ -e "$OKAT_ROOT/hold" ]
-  grep -q "$(st .last_backup.file)" "$OKAT_ROOT/hold"
+  grep -q "$(st .last_backup.snapshot)" "$OKAT_ROOT/hold"
   [ "$(state .migration_risk.images.crux)" = "$XT_REF2" ]
 }
 
@@ -692,7 +1351,7 @@ add_service() {
   [ "$(st .running)" = null ]
   [ "$(st .previous.release)" = "$FIRST" ]
   [ -e "$OKAT_ROOT/hold" ]
-  grep -q "$(st .last_backup.file)" "$OKAT_ROOT/hold"
+  grep -q "$(st .last_backup.snapshot)" "$OKAT_ROOT/hold"
   [ "$(state .migration_risk.images.postgres)" = "$PG_MINOR" ]
   # Nor does main going back to the old digest start the old release.
   rm "$OKAT_ROOT/hold"
@@ -850,7 +1509,7 @@ add_service() {
   [ "$(st .running.release)" = "$second" ]
 }
 
-@test "a failed pull waits: no dump, no hold, not marked failed" {
+@test "a failed pull waits: no snapshot, no hold, not marked failed" {
   deploy first
   first=$REL
   write_compose "$OK_REF2" "" second
@@ -901,12 +1560,12 @@ add_service() {
   case "$output" in *busy*) ;; *) false ;; esac
 }
 
-@test "the first run deploys without a dump" {
+@test "the first run deploys without a snapshot" {
   push first; reconcile
   [ "$(st .state)" = running ]; [ -z "$(dumps)" ]
 }
 
-@test "after a first start that failed, the next release deploys without a dump" {
+@test "after a first start that failed, the next release deploys without a snapshot" {
   push first; touch "$STUB_DIR/up_fails_$REL"; reconcile
   [ "$(st .state)" = failed ]; [ ! -e "$OKAT_ROOT/hold" ]
   write_compose "$OK_REF2" "$PG_REF" second; push second; reconcile
@@ -928,25 +1587,20 @@ add_service() {
   [ "$(st .running.release)" = "$REL" ]
 }
 
-@test "once a release has run, an image change dumps first" {
-  deploy first; write_compose "$OK_REF2" "$PG_REF" second; push second; reconcile
-  [ "$(st .state)" = running ]; [ "$(dumps | wc -l)" -eq 1 ]
-  [ "$(dumps)" = "docker compose -p openkat -f $OKAT_ROOT/releases/$REL/compose.yml --env-file $OKAT_ROOT/.env exec -T postgres pg_dumpall -U postgres" ]
-}
-
-@test "a failed deploy does not clear ever_ran: the next one still needs its dump" {
+@test "a failed deploy does not clear ever_ran: the next one still needs its snapshot" {
   fail_next "$OK_REF2"
   [ "$(st .running)" = null ]
   [ "$(state .ever_ran)" = true ]
   rm "$OKAT_ROOT/hold"
-  rm "$OKAT_ROOT"/backups/*.sql # with it, the run would wait (below)
+  rm -r "$OKAT_ROOT"/backups/pre-* # with it, the run would wait (below)
   write_compose "$OK_REF2" "" "forward fix"
   push "forward fix"
-  touch "$STUB_DIR/dump_fails"
+  touch "$STUB_DIR/pg_dumpall_fails"
   clear_calls
   reconcile
   [ -z "$(ups)" ]
-  [ "$(st .state)" = failed ]
+  [ "$(st .state)" = broken ] # stopped for the snapshot, and nothing may start
+  [[ "$(st .warning)" == *"OpenKAT is down"* ]]
   case "$(st .last_attempt.error)" in *dump*) ;; *) false ;; esac
 }
 
@@ -965,7 +1619,7 @@ EOF
   absent -xF '[true,false]' "$STUB_DIR/writes"
 }
 
-@test "after adopt, an image change dumps first" {
+@test "after adopt, an image change takes a snapshot first" {
   push first
   touch "$STUB_DIR/up_fails_$REL"
   reconcile
@@ -977,15 +1631,6 @@ EOF
   write_compose "$OK_REF2" "" second
   deploy second
   [ "$(dumps | wc -l)" -eq 1 ]
-}
-
-@test "the images are pulled before the dump and the up" {
-  deploy first
-  write_compose "$OK_REF2" "" second
-  clear_calls
-  deploy second
-  order=$(calls | sed -n 's/^docker compose .* pull .*/pull/p; s/^docker compose .* exec .*pg_dumpall.*/dump/p; s/^docker compose .* up .*/up/p' | tr '\n' ' ')
-  [ "$order" = "pull dump up " ]
 }
 
 @test "no run ever removes a volume" {
@@ -1350,7 +1995,7 @@ EOF
   [ "$(ups | wc -l)" -eq 1 ]
   [ "$(st .state)" = failed ]
   [ "$(st .previous.release)" = "$first" ]
-  grep -qx "dump: $(st .last_backup.file)" "$OKAT_ROOT/hold"
+  grep -qx "snapshot: $(st .last_backup.snapshot)" "$OKAT_ROOT/hold"
   # Fixed forward with the same images, it is loaded then.
   rm "$OKAT_ROOT/hold" "$STUB_DIR/seed_fails"
   write_compose "$OK_REF2" "" third
@@ -1583,11 +2228,13 @@ restored_over_an_open_one() {
   push second
   echo 200 >"$STUB_DIR/crisis_status_$REL"
   reconcile
+  calls | sed '1,/^docker run .*bytes-data/d' >"$STUB_DIR/after" # past the snapshot
+  mv "$STUB_DIR/after" "$STUB_DIR/calls.log"
   stopped_once "$REL"
   [ "$(st .state)" = held ]
   [ "$(st .previous.release)" = "$first" ]
   [ "$(head -n 1 "$OKAT_ROOT/hold")" = "deploy of release $REL failed after an image change; nothing restored" ]
-  grep -q "$(st .last_backup.file)" "$OKAT_ROOT/hold"
+  grep -q "$(st .last_backup.snapshot)" "$OKAT_ROOT/hold"
   [[ "$(st .warning)" == *"hold file written"*"$STOPPED"* ]]
   clear_calls
   reconcile
@@ -1698,7 +2345,7 @@ restored_over_an_open_one() {
   write_compose "$OK_REF2" "" second
   push second
   echo 200 >"$STUB_DIR/crisis_status_$REL"
-  touch "$STUB_DIR/stop_fails"
+  touch "$STUB_DIR/stop_fails_$REL" # not the one of the snapshot
   reconcile
   [ "$(st .state)" = broken ]
   [[ "$(st .warning)" == *"$OPEN"* ]]
@@ -1862,6 +2509,7 @@ restored_over_an_open_one() {
   fail_next "$OK_REF2"
   by_hand "$FIRST"
   opened
+  clear_calls # the snapshot stopped things too
   before=$(cat "$OKAT_ROOT/hold" "$OKAT_ROOT/state.json")
   run reconcile adopt "$FIRST"
   [ "$status" -eq 1 ]
@@ -2013,20 +2661,20 @@ no_writes_after() {
 # killed_after_up: a run that is killed (-9) as soon as `docker compose up` is done.
 killed_after_up() {
   mkdir -p "$BATS_TEST_TMPDIR/kill"
-  printf '#!/bin/sh\n"%s" "$@"; r=$?\ncase " $* " in *" up "*) kill -9 $PPID ;; esac\nexit $r\n' \
+  printf '#!/bin/sh\n"%s" "$@"; r=$?\ncase " $* " in *" --no-recreate "*) ;; *" up "*) kill -9 $PPID ;; esac\nexit $r\n' \
     "$SRC/test/stubs/docker" >"$BATS_TEST_TMPDIR/kill/docker"
   chmod +x "$BATS_TEST_TMPDIR/kill/docker"
   PATH="$BATS_TEST_TMPDIR/kill:$PATH" run reconcile
   [ "$status" -eq 137 ]
 }
 
-# age_dump: make the dump from before the upgrade an old one. The next run here
-# falls in the same second, and would give its own dump the same name.
-age_dump() {
-  aged=20000101T000000Z-before-$REL.sql
-  mv "$OKAT_ROOT/backups/$(state .migration_risk.dump)" "$OKAT_ROOT/backups/$aged"
+# age_snapshot: make the snapshot from before the upgrade an old one. The next run
+# here falls in the same second, and would give its own the same name.
+age_snapshot() {
+  aged=pre-$REL-20000101T000000Z
+  mv "$OKAT_ROOT/backups/$(state .migration_risk.snapshot)" "$OKAT_ROOT/backups/$aged"
   touch -d 2000-01-01 "$OKAT_ROOT/backups/$aged"
-  jq --arg b "$aged" '.migration_risk.dump = $b' "$OKAT_ROOT/state.json" >"$BATS_TEST_TMPDIR/s"
+  jq --arg b "$aged" '.migration_risk.snapshot = $b' "$OKAT_ROOT/state.json" >"$BATS_TEST_TMPDIR/s"
   cp "$BATS_TEST_TMPDIR/s" "$OKAT_ROOT/state.json"
 }
 
@@ -2081,7 +2729,7 @@ age_dump() {
   push c
   newer=$REL
   killed_after_up
-  dump=$(state .last_backup.file)
+  dump=$(state .last_backup.snapshot)
   write_compose
   push back
   [ "$REL" = "$first" ]
@@ -2092,7 +2740,7 @@ age_dump() {
   [ "$(st .running)" = null ]
   [ "$(st .previous.release)" = "$first" ]
   grep -q "$newer" "$OKAT_ROOT/hold"
-  grep -qx "dump: $dump" "$OKAT_ROOT/hold"
+  grep -qx "snapshot: $dump" "$OKAT_ROOT/hold"
   echo unhealthy >"$STUB_DIR/ps_health"
   reconcile
   [ "$(st .state)" = held ]
@@ -2102,48 +2750,142 @@ age_dump() {
   [ -z "$(ups)" ]
 }
 
-@test "killed during an upgrade, then its dump fails: waits, then finishes, without a person" {
+@test "killed during an upgrade, then its snapshot fails: broken while OpenKAT is down, then finishes, without a person" {
   deploy first
   first=$REL
   write_compose "$OK_NEWER" "" c
   push c
   killed_after_up
-  age_dump
-  dump=$(state .migration_risk.dump)
-  touch "$STUB_DIR/dump_fails"
+  age_snapshot
+  dump=$(state .migration_risk.snapshot)
+  touch "$STUB_DIR/pg_dumpall_fails"
   echo unhealthy >"$STUB_DIR/ps_health"
   clear_calls
   for _ in 1 2; do
     reconcile
-    [ "$(st .state)" = waiting ]
-    [[ "$(st .warning)" == *"dump failed"*"$dump"* ]]
-    [ "$(st .last_attempt.release)" = "$first" ]
+    [ "$(st .state)" = broken ]
+    [[ "$(st .warning)" == *"dump failed"*"OpenKAT is down"*"$dump"* ]]
+    [ "$(st .last_attempt.release)" = "$REL" ]
+    [ "$(st .last_attempt.result)" = snapshot-failed ]
+    [[ "$(st .last_attempt.error)" == *"OpenKAT is down"* ]]
     [ "$(state '.failed | length')" -eq 0 ]
     [ ! -e "$OKAT_ROOT/hold" ]
-    [ -s "$OKAT_ROOT/backups/$dump" ]
+    complete "$dump"
     [ -z "$(ups)" ]
   done
-  rm "$STUB_DIR/dump_fails" "$STUB_DIR/ps_health"
+  # Also when nothing more is stopped, and when the run gets no further.
+  touch "$STUB_DIR/volume_missing_bytes-data"
+  reconcile
+  [ "$(st .state)" = broken ]
+  [[ "$(st .warning)" == *"volume openkat_bytes-data"*"OpenKAT is down"* ]]
+  rm "$STUB_DIR/volume_missing_bytes-data"
+  touch "$STUB_DIR/pull_fails_$REL"
+  reconcile
+  [ "$(st .state)" = broken ]
+  [[ "$(st .warning)" == *"OpenKAT is down"* ]]
+  rm "$STUB_DIR/pull_fails_$REL"
+  # And when a later snapshot is cut off: the old release does not start.
+  rm "$STUB_DIR/pg_dumpall_fails"
+  killed_at openkat_xtdb-data:
+  mv "$OKAT_REPO_URL" "$OKAT_REPO_URL.away"
+  reconcile
+  [ "$(st .state)" = broken ]
+  [[ "$(st .warning)" == *"OpenKAT is down"* ]]
+  [ -z "$(ups)" ]
+  mv "$OKAT_REPO_URL.away" "$OKAT_REPO_URL"
+  rm "$STUB_DIR/ps_health"
   reconcile
   [ "$(st .state)" = running ]
   [ "$(st .running.release)" = "$REL" ]
 }
 
-@test "the same without the dump from before the upgrade: held, the old release does not start" {
+@test "killed after the up of an upgrade: the healthy release is recorded, without a second snapshot" {
   deploy first
   write_compose "$OK_NEWER" "" c
   push c
   killed_after_up
-  rm "$OKAT_ROOT"/backups/*.sql
-  touch "$STUB_DIR/dump_fails"
+  before=$(snapshots)
+  # Whatever a snapshot or a pull would do now.
+  touch "$STUB_DIR/pg_dumpall_fails" "$STUB_DIR/pull_fails_$REL"
   clear_calls
   reconcile
+  [ -z "$(steps)" ]
+  [ "$(seeds | wc -l)" -eq 1 ]
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$REL" ]
+  [ "$(st .warning)" = null ]
+  [ "$(state '.migration_risk, .snapshot_busy, .down' | sort -u)" = null ]
+  [ "$(snapshots)" = "$before" ]
+}
+
+@test "the same when the seed cannot be loaded: held, and the healthy stack is not stopped" {
+  deploy first
+  first=$REL
+  write_compose "$OK_NEWER" "" c
+  push c
+  killed_after_up
+  before=$(snapshots)
+  touch "$STUB_DIR/seed_fails"
+  clear_calls
+  reconcile
+  [ -z "$(steps)" ]
+  all_up
   [ "$(st .state)" = failed ]
-  echo unhealthy >"$STUB_DIR/ps_health"
+  [ "$(st .last_attempt.result)" = failed ]
+  [[ "$(st .last_attempt.error)" == *"loading the seed"* ]]
+  [ "$(st .previous.release)" = "$first" ]
+  grep -qx "snapshot: $before" "$OKAT_ROOT/hold"
+}
+
+@test "killed after the up of an upgrade, and the site is open: stopped before anything else" {
+  deploy first
+  write_compose "$OK_NEWER" "" c
+  push c
+  killed_after_up
+  opened
+  clear_calls
   reconcile
+  [ "$(steps)" = "stop-others " ]
+  [ "$(st .state)" = broken ]
+  [[ "$(st .warning)" == *"$STOPPED"* ]]
   [ -e "$OKAT_ROOT/hold" ]
+}
+
+@test "an upgrade that was cut off and seemed down is up again: nothing says that OpenKAT is down" {
+  deploy first
+  write_compose "$OK_NEWER" "" c
+  push c
+  killed_after_up
+  echo unhealthy >"$STUB_DIR/ps_health"
+  touch "$STUB_DIR/pull_fails_$REL"
   reconcile
-  [ "$(st .state)" = held ]
+  [ "$(st .state)" = broken ]
+  [[ "$(st .warning)" == *"OpenKAT is down"* ]]
+  rm "$STUB_DIR/ps_health"
+  mv "$OKAT_REPO_URL" "$OKAT_REPO_URL.away"
+  clear_calls
+  reconcile
+  [ -z "$(steps)" ]
+  [[ "$(st .warning)" != *"is down"* ]]
+  [ "$(state .down)" = null ]
+}
+
+@test "the same without the snapshot from before the upgrade: held, the old release does not start" {
+  deploy first
+  write_compose "$OK_NEWER" "" c
+  push c
+  killed_after_up
+  echo unhealthy >"$STUB_DIR/ps_health" # or it would be finished as it is
+  gone=$(state .migration_risk.snapshot)
+  rm -r "$OKAT_ROOT/backups/$gone"
+  touch "$STUB_DIR/pg_dumpall_fails"
+  clear_calls
+  reconcile
+  [ "$(st .state)" = broken ]
+  [ "$(st .last_attempt.result)" = snapshot-failed ]
+  [[ "$(st .warning)" == *"dump failed"*"OpenKAT is down"* ]]
+  grep -qx "snapshot: $gone, which is gone or not complete" "$OKAT_ROOT/hold"
+  says_down
   [ -z "$(ups)" ]
 }
 
@@ -2152,11 +2894,14 @@ age_dump() {
   write_compose "$OK_NEWER" "" c
   push c
   killed_after_up
+  echo unhealthy >"$STUB_DIR/ps_health" # or it would be finished as it is
+  touch "$STUB_DIR/up_heals"
+  age_snapshot
   # A registry that does not answer in between must not end in a hold.
   touch "$STUB_DIR/pull_fails_$REL"
   clear_calls
   reconcile
-  [ "$(st .state)" = waiting ]
+  [ "$(st .state)" = broken ]
   [ ! -e "$OKAT_ROOT/hold" ]
   [ -z "$(ups)" ]
   rm "$STUB_DIR/pull_fails_$REL"
@@ -2166,19 +2911,20 @@ age_dump() {
   [ "$(state .migration_risk)" = null ]
 }
 
-@test "killed during an upgrade that then fails: the hold file names the dump from before it" {
+@test "killed during an upgrade that then fails: the hold file names the snapshot from before it" {
   deploy first
   write_compose "$OK_NEWER" "" c
   push c
   killed_after_up
-  age_dump
-  before=$(state .migration_risk.dump)
+  echo unhealthy >"$STUB_DIR/ps_health" # or it would be finished as it is
+  age_snapshot
+  before=$(state .migration_risk.snapshot)
   export OKAT_KEEP_SNAPSHOTS=1
   touch "$STUB_DIR/up_fails_$REL"
   reconcile
-  [ "$(state .last_backup.file)" != "$before" ]
-  grep -qx "dump: $before" "$OKAT_ROOT/hold"
-  [ -s "$OKAT_ROOT/backups/$before" ]
+  [ "$(state .last_backup.snapshot)" != "$before" ]
+  grep -qx "snapshot: $before" "$OKAT_ROOT/hold"
+  complete "$before"
 }
 
 @test "an upgrade records its risk before up, and drops it in the write that records it running" {
@@ -2195,7 +2941,7 @@ EOF
   clear_calls
   write_compose "$OK_NEWER" "" c
   deploy c
-  [ "$(calls | grep -B1 '^docker compose .* up ' | head -n 1)" = "state $first $REL" ]
+  [ "$(calls | grep -B1 '^docker compose .* up .* --remove-orphans' | tail -n 2 | head -n 1)" = "state $first $REL" ]
   grep -qx "state $REL null" "$STUB_DIR/calls.log"
   absent -x "state $REL $REL" "$STUB_DIR/calls.log"
 }

@@ -25,6 +25,11 @@
 #   OKAT_VERIFY_TRIES          20   times to look at Rocky, 3 seconds apart, while
 #                                    one of its pages gives no answer
 #   OKAT_KEEP_SNAPSHOTS        5
+#   OKAT_DUMP_TIMEOUT          1200 seconds pg_dumpall may take
+#   OKAT_ARCHIVE_TIMEOUT       1800 seconds each of the two archives may take: 36 GB
+#                                    at 20 MB/s, more than a volume can grow to on
+#                                    the 128 GB disk that also holds the snapshots.
+#                                    The unit's time limit must be above the sum
 #   OKAT_INSTALLED_RECONCILER  /usr/local/lib/openkat/reconcile.sh
 #   OKAT_LOCK_WAIT             300  seconds retry and adopt wait for a busy run
 #
@@ -96,7 +101,7 @@
 # --services` does, with a service whose image is missing or not a literal
 # reference (an alias, a variable), or without one of the seven images that own
 # data (the five OpenKAT images, PostgreSQL, XTDB) is refused before anything is
-# pulled, dumped or started, and is never adopted.
+# pulled, stopped or started, and is never adopted.
 #
 # Every service whose image is one of those seven counts as owning data, whatever
 # the registry: katalogus runs the boefjes image and migrates its own database.
@@ -108,16 +113,50 @@
 # was recorded}. When other services with that image pin or run something else,
 # the entry also has differs: {<service>: {ref, digest}}.
 #
-# A deploy that changes an image that owns data, of any service, dumps the
-# databases first, and stops when that fails, except
+# A deploy that changes an image that owns data, of any service, takes a snapshot
+# first, and stops when that fails, except
 # until a release has run successfully once (ever_ran in state.json): before
-# that there is nothing worth keeping, and a dump might not be possible after a
-# first start that failed halfway. No volume is ever removed.
+# that there is nothing worth keeping, and a snapshot might not be possible after
+# a first start that failed halfway. No volume is ever removed.
+#
+# The snapshot is backups/pre-<release>-<UTC time>/ with postgres.sql,
+# xtdb-data.tgz and bytes-data.tgz, taken while everything is stopped but, for the
+# dump, PostgreSQL: OpenKAT is down from then until the release is up. It is made
+# in backups/.incomplete and gets its name only when all three files are complete,
+# so a directory named pre-* is a whole snapshot. What a killed run left behind is
+# removed by the next one, which starts PostgreSQL itself when it is stopped.
+#
+# When the snapshot fails, the release that ran is brought back up and verified:
+# "failed" with last_attempt.result "snapshot-failed", or "broken" when it does not
+# come back. The release is not on the failed list. The hold file is written
+# instead, once the outcome is known, because every new attempt stops OpenKAT
+# again: a person removes it once the cause is gone.
+#
+# A run that is killed leaves OpenKAT stopped. So snapshot_busy (the release) is in
+# state.json from before the first stop until a release is recorded as running or
+# the failure is dealt with. A run that finds it does this first (after_cut_off),
+# before the fetch, which may fail:
+#   a hold file, so a person is at work    nothing is started; every run warns
+#   no Docker daemon                       the same, "broken"
+#   an upgrade was cut off before it       the old release may not start: "broken",
+#   (migration_risk)                       and the run goes on to try again
+#   else, the first time for a release     the old release is brought back:
+#   (snapshot_cut remembers it)            "waiting", and the next run tries again
+#   else                                   brought back, then the hold file
+#
+# While OpenKAT is down for one of these reasons, down in state.json says why, and
+# every run is "broken" with that warning, also under a hold file, until a release
+# is seen verified. Without a hold file every run first looks whether it is up
+# again, and tries to bring the old release back; not after migration_risk.
+#
+# An upgrade that was killed after its `up` is finished without a second snapshot
+# when its release is verified: that one would hold data that may be migrated, and
+# would stop a healthy stack.
 #
 # A failed deploy restores the release that ran before it, but only when that
 # cannot cross a migration: every service with an image that owns data pins the
 # identical reference, tag and digest, in both. Otherwise nothing
-# is restored, and the run writes the hold file itself, naming the dump, so
+# is restored, and the run writes the hold file itself, naming the snapshot, so
 # nothing starts against data that may be migrated until a person has looked. A
 # failed restore is "broken". A first start that fails has nothing to restore:
 # "failed", no hold file, and any later release may follow.
@@ -130,7 +169,7 @@
 #
 # A release with a lower OpenKAT version, XTDB version or PostgreSQL major than
 # the one that ran last, or one whose versions cannot be read, is refused too:
-# going back means restoring a dump and adopting. A refused release is not on
+# going back means restoring a snapshot and adopting. A refused release is not on
 # the failed list.
 #
 # A running release whose site is open is stopped without trying to repair it.
@@ -139,8 +178,9 @@
 # If that fails the state is "failed" with last_attempt.result "reapply-failed",
 # and the next run tries again. That also happens while another release waits,
 # failed or is refused. A pull that fails leaves everything else as it is
-# ("waiting"), and so does a dump that fails for an upgrade that was cut off,
-# while the dump from before it exists.
+# ("waiting"). When the snapshot fails for an upgrade that was cut off, neither
+# release may be started: OpenKAT stays down, "broken", and the next run tries
+# again without a hold file, while the snapshot from before the upgrade exists.
 #
 # Exit: 0, also when a deploy fails or the fetch fails (the status says so);
 #       non-zero only on its own errors; 2 on bad usage.
@@ -203,18 +243,23 @@ base_url=${OKAT_BASE_URL:-http://127.0.0.1:8000}
 health_timeout=${OKAT_HEALTH_TIMEOUT:-600}
 verify_tries=${OKAT_VERIFY_TRIES:-20}
 keep_snapshots=${OKAT_KEEP_SNAPSHOTS:-5}
+dump_timeout=${OKAT_DUMP_TIMEOUT:-1200}
+archive_timeout=${OKAT_ARCHIVE_TIMEOUT:-1800}
 lock_wait=${OKAT_LOCK_WAIT:-300}
 installed=${OKAT_INSTALLED_RECONCILER:-/usr/local/lib/openkat/reconcile.sh}
 case $base_url in http://* | https://*) ;; *) usage ;; esac
 case $health_timeout in '' | *[!0-9]*) usage ;; esac
 case $verify_tries in '' | *[!0-9]*) usage ;; esac
 case $keep_snapshots in '' | *[!0-9]*) usage ;; esac
+case $dump_timeout in '' | *[!0-9]*) usage ;; esac
+case $archive_timeout in '' | *[!0-9]*) usage ;; esac
 case $lock_wait in '' | *[!0-9]*) usage ;; esac
 
 dir=$root
 repo=$dir/repo
 state_file=$dir/state.json
 backups=$dir/backups
+incomplete=$backups/.incomplete # a snapshot that is being made
 hold=$dir/hold
 project=openkat
 # The images that own data, as "<key in the status>:<main service>:<image name>".
@@ -230,7 +275,11 @@ not_stopped_text="the site was open and stopping it failed"
 open_text="the site is open and stopping it failed: the site may still be open"
 tried=""       # the release brought up last in this run
 bad=""         # what the last verify found wrong, one service per line
-dump_failed=no # whether the dump before a deploy failed
+no_snapshot=no # whether the snapshot before a deploy failed
+stopped=no     # whether the snapshot stopped OpenKAT
+may_start=yes  # no when a volume is missing: `up` would create an empty one
+limit=""       # a time limit in seconds for `compose`
+said=""        # the last message of say
 verified=no    # whether that release, or the running one, passed verify
 open_rel=""    # the release whose site was open, until it is seen closed
 open_why=""    # what showed that
@@ -253,7 +302,15 @@ elif ! flock -w "$lock_wait" 9; then
   exit 1
 fi
 
+# no_archiver: remove the archive container, which outlives its docker client.
+no_archiver() { docker rm -f openkat-snapshot >/dev/null 2>&1 || true; }
+
 rm -rf "$dir"/.run.* # left by a run that was killed; the lock is ours now
+# So is a snapshot that is not complete; its archive container may still run.
+if [ -e "$incomplete" ]; then
+  no_archiver
+  rm -rf "$incomplete" || echo "$incomplete could not be removed" >&2
+fi
 work=$(mktemp -d "$dir/.run.XXXXXX")
 # $work/out collects the raw output of the commands run, for the journal only;
 # $work/msg the script's own messages, which may be published.
@@ -283,7 +340,11 @@ trap 'exit 1' HUP INT TERM
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
 # say <text>: a message of this script's own, which may be published.
-say() { printf '%s\n' "$*" >>"$work/msg"; }
+# $said keeps the last one, for when the disk is full.
+say() {
+  said=$*
+  printf '%s\n' "$*" >>"$work/msg" || true
+}
 
 # secrets: the values in .env, as a JSON array, for redaction.
 secrets() {
@@ -305,10 +366,11 @@ jset() {
     mv -f "$state_file.tmp" "$state_file"
 }
 
-# bounded <seconds> <command...>: run with a time limit where `timeout` exists.
+# bounded <seconds> <command...>: run with a time limit where `timeout` exists;
+# killed when it does not end within 10 seconds after that.
 bounded() {
   if command -v timeout >/dev/null 2>&1; then
-    timeout "$@"
+    timeout -k 10 "$@"
   else
     shift
     "$@"
@@ -334,7 +396,7 @@ write_status() {
     --argjson secrets "$(secrets)" '{
     checked_at: $at,
     state: .state,
-    hold_reason: (if .state == "held" then $h else null end),
+    hold_reason: (if .state == "held" or (.down and $h != "") then $h else null end),
     target: .target,
     running: .running,
     previous: .previous,
@@ -352,10 +414,22 @@ write_status() {
 finish() {
   state=$1
   if [ "$verified" = yes ]; then
-    jset 'del(.site_open)'
+    jset 'del(.site_open, .down)'
   elif [ "$cmd" = run ]; then
     close_site
   fi
+  # See after_cut_off: OpenKAT is down until a release is seen verified.
+  is_down=$(jget .down)
+  if [ -n "$is_down" ]; then
+    state=broken
+  elif [ -n "$(jget .snapshot_busy.release)" ]; then
+    is_down="the snapshot before release $(jget .snapshot_busy.release) was cut off: OpenKAT is down"
+    [ "$state" = held ] || state=broken
+  fi
+  case $warning in
+  *"$is_down"*) ;;
+  *) warning="$is_down${warning:+; $warning}" ;;
+  esac
   if [ -n "$(jget .site_open)" ]; then warning="${warning:+$warning; }$open_text"; fi
   jset --arg s "$state" '.state = $s | if $s == "broken" then . else del(.stop_failed) end'
   write_status
@@ -366,7 +440,8 @@ finish() {
 compose() {
   r=$1
   shift
-  docker compose -p "$project" -f "$dir/releases/$r/compose.yml" --env-file "$dir/.env" "$@"
+  set -- docker compose -p "$project" -f "$dir/releases/$r/compose.yml" --env-file "$dir/.env" "$@"
+  if [ -n "$limit" ]; then bounded "$limit" "$@"; else "$@"; fi
 }
 
 # pins <compose file>: "<service> <image>" for every service it defines, one per
@@ -738,33 +813,155 @@ kat_refs() {
 # last_ran: the release that ran last; empty when there is none.
 last_ran() { jget '.running.release // .previous.release'; }
 
-# dump <release>: a dump of the databases into backups/, before applying
-# <release>; refused when pg_dumpall fails or writes nothing. Only when
-# <release> pins other images that own data than what ran last. The newest
-# $keep_snapshots are kept, and the one migration_risk names. Skipped until a
-# release has run successfully once.
-dump() {
+# whole <directory>: whether it holds a whole snapshot.
+whole() {
+  [ -s "$1/postgres.sql" ] && [ -s "$1/xtdb-data.tgz" ] && [ -s "$1/bytes-data.tgz" ]
+}
+
+# only <release> [service]: whether nothing of the project runs but [service],
+# also no container of a service that <release> does not define.
+only() {
+  compose "$1" ps --format json >"$work/ps" 2>>"$work/out" &&
+    jq -e -s --arg s "${2:-}" 'flatten | all(.[]; .Service == $s)' "$work/ps" >/dev/null 2>>"$work/out"
+}
+
+# snapshot <release>: PostgreSQL, XTDB and Bytes into backups/, before applying
+# <release>; refused when any part of it fails or is empty. Only when <release>
+# pins other images that own data than what ran last. The newest $keep_snapshots
+# are kept, and the one migration_risk names. Skipped until a release has run
+# successfully once. When it fails, or succeeds, OpenKAT is down ($stopped).
+snapshot() {
   [ "$(jget .ever_ran)" = true ] || return 0
   l=$(last_ran)
   if [ -n "$l" ] && safe_restore "$1" "$l"; then return 0; fi
-  f=$backups/$(date -u +%Y%m%dT%H%M%SZ)-before-$1.sql
-  # exec reaches the project's postgres container, whichever release file
-  # names it.
-  if ! (umask 077 && compose "$1" exec -T postgres pg_dumpall -U postgres >"$f" 2>>"$work/out"); then
-    rm -f "$f"
-    say "database dump failed, nothing deployed (output in the journal)"
+  # The release whose containers are there: the one of an upgrade that was cut
+  # off, else what ran last. An older PostgreSQL never starts on newer data;
+  # <release> has the same images as an upgrade that was cut off (same_risk).
+  base=$(jget .migration_risk.release)
+  if [ -z "$base" ]; then
+    base=$l
+  elif [ ! -f "$dir/releases/$base/compose.yml" ]; then
+    base=$1
+  fi
+  volumes_there || return 1
+  # The size of the last snapshot is the only estimate at hand. Data that has grown
+  # may still not fit; that fails later, with OpenKAT stopped.
+  last=$(jget .last_backup.snapshot)
+  if [ -n "$last" ] && whole "$backups/$last"; then
+    needs=$(du -sk "$backups/$last" 2>>"$work/out" | cut -f 1) || needs=""
+    room=$(df -Pk "$backups" 2>>"$work/out" | awk 'NR == 2 { print $4 }') || room=""
+    if [ -n "$needs" ] && [ -n "$room" ] && [ "$room" -lt "$needs" ]; then
+      say "not enough room in backups/: $room kB is free, the last snapshot took $needs kB"
+      return 1
+    fi
+  fi
+  if ! (umask 077 && mkdir "$incomplete") 2>>"$work/out"; then
+    say "its directory could not be made"
     return 1
   fi
-  if [ ! -s "$f" ]; then
-    rm -f "$f"
-    say "database dump is empty, nothing deployed"
+  if ! jset --arg r "$1" --arg at "$(now)" '.snapshot_busy = {release: $r, at: $at}'; then
+    rm -rf "$incomplete"
+    say "writing state.json failed"
     return 1
   fi
-  jset --arg f "${f##*/}" --arg at "$(now)" '.last_backup = {file: $f, at: $at}'
+  if ! take "$base"; then
+    rm -rf "$incomplete"
+    return 1
+  fi
+  name=pre-$1-$(date -u +%Y%m%dT%H%M%SZ)
+  # -T: never into a directory that has this name already.
+  if ! mv -T "$incomplete" "$backups/$name" 2>>"$work/out"; then
+    rm -rf "$incomplete"
+    say "it could not be given its name"
+    return 1
+  fi
+  if ! jset --arg s "$name" --arg at "$(now)" '.last_backup = {snapshot: $s, at: $at}'; then
+    say "writing state.json failed"
+    return 1
+  fi
   # shellcheck disable=SC2012 # names are ours: digits, letters, dashes
-  ls -1t "$backups"/*.sql | tail -n +"$((keep_snapshots + 1))" | while read -r stale; do
-    [ "${stale##*/}" = "$(jget .migration_risk.dump)" ] || rm -f "$stale"
+  ls -1dt "$backups"/pre-* | tail -n +"$((keep_snapshots + 1))" | while read -r old_one; do
+    case ${old_one##*/} in
+    "$name" | "$(jget .migration_risk.snapshot)") ;;
+    *) rm -rf "$old_one" ;;
+    esac
   done
+}
+
+# volumes_there: whether the volumes with data exist. `docker run -v` and `up`
+# create one that is missing, an empty one: then nothing may start ($may_start).
+volumes_there() {
+  for v in postgres-data xtdb-data bytes-data; do
+    if ! docker volume inspect "${project}_$v" >/dev/null 2>>"$work/out"; then
+      may_start=no
+      say "volume ${project}_$v is not there"
+      return 1
+    fi
+  done
+}
+
+# take <release>: stop everything and write the three files into $incomplete, with
+# the compose file of <release>.
+take() {
+  names=$(services "$dir/releases/$1/compose.yml" | grep -vx postgres) || names=""
+  stopped=yes
+  # Service names are [a-z0-9_-]: split on purpose, one argument each.
+  # shellcheck disable=SC2086
+  if ! compose "$1" stop $names >>"$work/out" 2>&1; then
+    say "stopping the services failed (output in the journal)"
+    return 1
+  fi
+  if ! only "$1" postgres; then
+    say "something besides PostgreSQL is still running after the stop"
+    return 1
+  fi
+  # A run that was killed may have left it stopped. As it is, not recreated.
+  if ! compose "$1" up -d --no-recreate --wait --wait-timeout "$health_timeout" postgres >>"$work/out" 2>&1; then
+    say "PostgreSQL did not come up for the dump (output in the journal)"
+    return 1
+  fi
+  sql=$incomplete/postgres.sql
+  if ! (umask 077 && limit=$dump_timeout &&
+    compose "$1" exec -T postgres sh -c 'pg_dumpall -U "$POSTGRES_USER"' >"$sql" 2>>"$work/out"); then
+    # Ends a pg_dumpall that outlived its client.
+    compose "$1" stop postgres >>"$work/out" 2>&1 || true
+    say "database dump failed or took longer than $dump_timeout seconds (output in the journal)"
+    return 1
+  fi
+  if [ ! -s "$sql" ]; then
+    say "database dump is empty"
+    return 1
+  fi
+  # pg_dumpall ends with this line; without it the end was lost on the way.
+  if ! tail -n 5 "$sql" | grep -q '^-- PostgreSQL database cluster dump complete'; then
+    say "database dump is not complete"
+    return 1
+  fi
+  if ! compose "$1" stop postgres >>"$work/out" 2>&1 || ! only "$1"; then
+    say "stopping PostgreSQL failed (output in the journal)"
+    return 1
+  fi
+  ref=$(image_ref "$dir/releases/$1/compose.yml" postgres)
+  for v in xtdb-data bytes-data; do
+    # Root in the container, to read every file; the directory is ours, so the
+    # archives can be deleted, and 0700, so nobody else reads them.
+    no_archiver
+    if ! bounded "$archive_timeout" docker run --rm --name openkat-snapshot --network none -v "${project}_$v:/v:ro" \
+      -v "$incomplete:/out" "$ref" tar -C /v -czf "/out/$v.tgz" . >>"$work/out" 2>&1; then
+      no_archiver
+      say "archive of $v failed or took longer than $archive_timeout seconds (output in the journal)"
+      return 1
+    fi
+    if [ ! -s "$incomplete/$v.tgz" ]; then
+      say "archive of $v is empty"
+      return 1
+    fi
+  done
+  # On disk before it gets its name, or a power cut could leave empty files.
+  if ! whole "$incomplete" || ! sync -f "$incomplete" 2>>"$work/out"; then
+    say "the files are not complete on disk"
+    return 1
+  fi
 }
 
 # lower <a> <b>: whether version <a> is lower than <b>, number by number; also
@@ -807,7 +1004,7 @@ downgrade() {
 }
 
 # note_risk <release>: before <release> is started: when going back from it to
-# what ran last could cross a migration, write migration_risk. The dump it names
+# what ran last could cross a migration, write migration_risk. The snapshot it names
 # stays the one from before the first attempt with these images.
 note_risk() {
   [ "$(jget .ever_ran)" = true ] || return 0
@@ -815,8 +1012,8 @@ note_risk() {
   f=$dir/releases/$1/compose.yml
   if ! jset --arg r "$1" --argjson im "$(data_refs "$f")" \
     '.migration_risk = {release: $r, images: $im,
-                        dump: (.migration_risk.dump // .last_backup.file)}'; then
-    say "writing state.json failed, nothing deployed"
+                        snapshot: (.migration_risk.snapshot // .last_backup.snapshot)}'; then
+    say "writing state.json failed"
     return 1
   fi
 }
@@ -840,24 +1037,21 @@ link_current() {
   mv -fT "$dir/.current.tmp" "$dir/current"
 }
 
-# attempt <release> <how>: bring it up and verify. <how> is `restart` (dump the
-# databases when images change, and note the migration risk first; load the seed
+# attempt <release> <how>: bring it up and verify. <how> is `restart` (take a
+# snapshot when images change, and note the migration risk first; load the seed
 # before verifying when OpenKAT images change), `reapply`
-# (bring the same release up again: no dump, as nothing can migrate, and the
+# (bring the same release up again: no snapshot, as nothing can migrate, and the
 # database may be what is down) or `recreate` (as reapply, but replace the
 # containers the last verify found wrong, which a plain `up` leaves alone while
 # they run, also when they hang). Messages go to $work/msg (emptied first).
 attempt() {
   : >"$work/msg" || return 1
-  touched=no
   if [ "$2" = restart ]; then
-    if ! dump "$1"; then
-      dump_failed=yes
+    if ! snapshot "$1" || ! note_risk "$1"; then
+      no_snapshot=yes
       return 1
     fi
-    note_risk "$1" || return 1
   fi
-  touched=yes
   tried=$1
   how_up=$2
   verified=no
@@ -892,7 +1086,7 @@ record_running() {
        | .running = {release: $r, commit: $c, since: $at, images: $im} end)
     | .ever_ran = true
     | .last_attempt = {release: $r, result: "deployed", at: $at, error: null}
-    | del(.migration_risk)'
+    | del(.migration_risk, .snapshot_busy, .snapshot_cut)'
   link_current "$1"
   prune
 }
@@ -902,7 +1096,7 @@ record_failure() {
   jset --arg r "$1" --arg at "$(now)" --arg e "$(tail -n 20 "$work/msg")" '
     .failed = (((.failed // []) - [$r]) + [$r])[-50:]
     | .last_attempt = {release: $r, result: "failed", at: $at, error: $e}
-    | del(.stop_failed)'
+    | del(.stop_failed, .snapshot_busy, .snapshot_cut)'
   recorded=yes
 }
 
@@ -1015,11 +1209,12 @@ same_risk() {
   [ "$(data_refs "$f")" = "$(jq -c -S '.migration_risk.images' "$state_file")" ]
 }
 
-# hold_for_risk <reason>: write the hold file, with the dump from before the
+# hold_for_risk <reason>: write the hold file, with the snapshot from before the
 # images changed; nothing is known to run any more.
 hold_for_risk() {
-  b=$(jget .migration_risk.dump)
-  printf '%s\ndump: %s\n' "$1" "${b:-none}" >"$hold"
+  b=$(jget .migration_risk.snapshot)
+  if [ -n "$b" ] && ! whole "$backups/$b"; then b="$b, which is gone or not complete"; fi
+  printf '%s\nsnapshot: %s\n' "$1" "${b:-none}" >"$hold"
   jset 'if .running then .previous = .running | .running = null else . end'
 }
 
@@ -1035,8 +1230,8 @@ keep_running() {
   if ! same_risk "$kr"; then
     m=$(jget .migration_risk.release)
     say "release $m was started and may have changed the data; release $kr, with other images, is not started"
-    hold_for_risk "$(tail -n 1 "$work/msg")"
-    warning="${warning:+$warning; }$(tail -n 1 "$work/msg"): hold file written (dump ${b:-none}); see the runbook"
+    hold_for_risk "$said"
+    warning="${warning:+$warning; }$said: hold file written (snapshot ${b:-none}); see the runbook"
     return 1
   fi
   # An open site first: the repairs below take long, and do not come before the
@@ -1056,12 +1251,155 @@ keep_running() {
     # Without a service known to be wrong, nothing is recreated; and recreating
     # does not close an open site.
     if [ -n "$open_rel" ] || [ -z "$bad" ] || ! attempt "$kr" recreate; then
-      warning="${warning:+$warning; }running release $kr was unhealthy; re-applying it failed: $(tail -n 1 "$work/msg")"
+      warning="${warning:+$warning; }running release $kr was unhealthy; re-applying it failed: $said"
       return 1
     fi
   fi
   link_current "$kr"
   warning="${warning:+$warning; }running release $kr was unhealthy; $how it"
+}
+
+# come_back: bring the release that ran before the snapshot back up and verify it,
+# through the guard as always. What came of it goes in $outcome; $back is up when
+# $verified is yes.
+come_back() {
+  back=$(last_ran)
+  # When nothing was stopped, first look: most likely it runs. An open site is not
+  # brought up again.
+  if [ "$stopped" = yes ] || ! verify "$back"; then
+    if [ -z "$open_rel" ] && [ "$may_start" = yes ] && volumes_there; then attempt "$back" reapply || true; fi
+  fi
+  if [ "$verified" = yes ]; then
+    outcome="release $back runs"
+  elif [ "$may_start" = no ]; then
+    outcome="OpenKAT is down or not healthy, and release $back is not started: $said"
+  else
+    outcome="OpenKAT is down, release $back did not come back: $said"
+  fi
+}
+
+# settle <release> <fault> [hold]: the snapshot before <release> is over: record
+# what come_back did, and with `hold` write the hold file and last_attempt, in that
+# order: a run killed in between still finds the marker. Ends the run.
+settle() {
+  text="$2; $outcome"
+  echo "$text" >&2
+  if [ -n "${3:-}" ]; then
+    next="remove this file to try again"
+    [ "$verified" = yes ] || next='see the runbook, "Recovering after an image change", before removing this file'
+    printf '%s\n%s\n' "$text" "$next" >"$hold" || echo "the hold file could not be written" >&2
+  fi
+  jset --arg r "$1" --arg at "$(now)" --arg e "$text" --arg o "$outcome" --arg up "$verified" --arg hold "${3:-}" '
+    del(.snapshot_busy)
+    | if $hold != "" then
+        .last_attempt = {release: $r, result: "snapshot-failed", at: $at, error: $e} | del(.snapshot_cut)
+      else .snapshot_cut = $r end
+    | if $up == "yes" then (if .running then . else .running = .previous | .previous = null end)
+      else .down = $o | (if .running then .previous = .running | .running = null else . end) end'
+  [ -z "${3:-}" ] || recorded=yes
+  warning="$text${3:+; hold file written}"
+  if [ "$verified" = no ]; then finish broken; fi
+  link_current "$back"
+  if [ -n "${3:-}" ]; then finish failed; fi
+  warning="$warning; tried once more next run"
+  finish waiting
+}
+
+# still_down: .down is set, without a hold file: whether OpenKAT is up again, and
+# the old release brought back when it is not, unless it may not start any more.
+still_down() {
+  if [ -n "$m" ]; then
+    if verify "$m"; then jset 'del(.down)'; fi
+  else
+    come_back
+    if [ "$verified" = yes ]; then
+      jset 'del(.down) | if .running then . else .running = .previous | .previous = null end'
+      link_current "$back"
+    else
+      jset --arg d "$outcome" '.down = $d'
+    fi
+  fi
+  [ -z "$open_rel" ] || finish broken # stops it
+  if [ "$verified" = yes ] && [ -n "$tried" ]; then
+    warning="release $back runs again; what is new is tried next run"
+    finish waiting
+  fi
+  verified=no # what follows is not about this release
+}
+
+# after_cut_off: at the start of a run, when an earlier one was killed between the
+# first stop of a snapshot and the end of its deploy, or left OpenKAT down. The
+# cases are at the top of this file, "A run that is killed leaves OpenKAT stopped".
+after_cut_off() {
+  cut=$(jget .snapshot_busy.release)
+  if [ -z "$cut" ] && [ -z "$(jget .down)" ]; then return 0; fi
+  m=$(jget .migration_risk.release)
+  if [ -e "$hold" ]; then
+    # Start nothing; but a person may have brought either release up.
+    for r in "$(last_ran)" "$m"; do
+      [ -n "$r" ] && verify "$r" && break
+    done
+    [ "$verified" = no ] || jset 'del(.snapshot_busy, .snapshot_cut, .down) | .state = "held"'
+    return 0
+  fi
+  bounded 60 docker info >/dev/null 2>&1 || return 0 # finish says it is down
+  if [ -z "$cut" ]; then
+    still_down
+    return 0
+  fi
+  if [ -n "$m" ]; then
+    # The new release may be up, when it was killed late. It is not recorded yet:
+    # the deploy does that, and looks again.
+    if verify "$m"; then
+      jset 'del(.snapshot_busy, .down)'
+      verified=no
+      return 0
+    fi
+    jset --arg d "the deploy of release $cut was cut off after release $m may have changed the data: OpenKAT is down until it succeeds" \
+      '.down = $d | .state = "broken" | del(.snapshot_busy)'
+    # Now, as this run may be killed too.
+    warning=$(jget .down)
+    write_status
+    warning=""
+    [ -z "$open_rel" ] || finish broken # stops it
+    return 0
+  fi
+  stopped=yes
+  fault="the snapshot before release $cut was cut off"
+  come_back
+  if [ "$(jget .snapshot_cut)" = "$cut" ]; then settle "$cut" "$fault twice" hold; fi
+  settle "$cut" "$fault"
+}
+
+# without_snapshot <release>: the snapshot before <release> failed, or could not be
+# recorded: nothing is deployed. Ends the run.
+without_snapshot() {
+  fault="the snapshot before release $1 failed: $said"
+  m=$(jget .migration_risk.release)
+  if [ -z "$m" ]; then
+    come_back
+    settle "$1" "$fault" hold
+  fi
+  # An upgrade that was cut off: the release before it may not start any more, and
+  # this one not yet. With the snapshot from before it nothing is lost by retrying.
+  if [ "$stopped" = yes ] || [ -n "$(jget .down)" ] || ! verify "$m"; then
+    verified=no
+    fault="$fault; OpenKAT is down until a snapshot succeeds"
+    jset --arg d "$fault" '.down = $d'
+  fi
+  b=$(jget .migration_risk.snapshot)
+  if [ -n "$b" ] && whole "$backups/$b"; then
+    warning="$fault; retried next run, the snapshot from before release $m is kept ($b)"
+  else
+    hold_for_risk "$fault; release $m may have changed the data"
+    warning="$fault: hold file written (snapshot ${b:-none}); see the runbook"
+  fi
+  jset --arg r "$1" --arg at "$(now)" --arg e "$fault" '
+    .last_attempt = {release: $r, result: "snapshot-failed", at: $at, error: $e}
+    | del(.snapshot_busy, .snapshot_cut)'
+  recorded=yes
+  if [ "$verified" = no ]; then finish broken; fi
+  finish waiting
 }
 
 # deploy <release> <commit>: apply a release other than the running one.
@@ -1087,36 +1425,41 @@ deploy() {
   fi
   # After a failure that may have migrated the data, only the same images.
   if ! same_risk "$1"; then
-    warning="release $1 would start other images than release $(jget .migration_risk.release), whose failed deploy may have migrated the data: restore the dump with the previous release and adopt it first (README, \"Recovering after an image change\")"
+    warning="release $1 would start other images than release $(jget .migration_risk.release), whose failed deploy may have migrated the data: restore the snapshot with the previous release and adopt it first (README, \"Recovering after an image change\")"
     keep_running || true
     finish failed
   fi
   if downgrade "$1"; then
-    warning="release $1 would go back to an older OpenKAT, XTDB or PostgreSQL than release $(last_ran), which ran last and may have changed the data, or its version cannot be read: restore a dump with the older release and adopt it instead (README, \"Recovering after an image change\")"
+    warning="release $1 would go back to an older OpenKAT, XTDB or PostgreSQL than release $(last_ran), which ran last and may have changed the data, or its version cannot be read: restore a snapshot with the older release and adopt it instead (README, \"Recovering after an image change\")"
     keep_running || true
     finish failed
   fi
+  # An upgrade that was killed after its `up`, and is healthy.
+  is_up=no
+  if [ "$1" = "$(jget .migration_risk.release)" ] && verify "$1"; then is_up=yes; fi
   # Pull first: a registry that does not answer changes nothing.
-  if ! compose "$1" pull -q >>"$work/out" 2>&1; then
+  if [ "$is_up" = no ] && ! compose "$1" pull -q >>"$work/out" 2>&1; then
     warning="pull of the images of release $1 failed, retried next run (output in the journal)"
     # Not after an upgrade that was cut off: the next run finishes it, no hold.
     if [ -n "$old" ] && same_risk "$old"; then keep_running || true; fi
     finish waiting
   fi
-  if attempt "$1" restart; then
+  if [ "$is_up" = yes ]; then
+    # It may have been killed before its seed was loaded.
+    tried=$1
+    verified=no
+    if load_seed "$1" && verify "$1"; then applied=yes; else applied=no; fi
+  elif attempt "$1" restart; then
+    applied=yes
+  else
+    applied=no
+  fi
+  if [ "$applied" = yes ]; then
     record_running "$1" "$2"
     finish running
   fi
-  # An upgrade that was cut off, whose dump from before it is still there: only
-  # wait (PostgreSQL may not be ready yet), the next run tries again.
-  b=$(jget .migration_risk.dump)
-  if [ "$dump_failed" = yes ] && [ -n "$b" ] && [ -s "$backups/$b" ]; then
-    warning="$(tail -n 1 "$work/msg"); retried next run, the dump from before release $1 is kept ($b)"
-    finish waiting
-  fi
+  [ "$no_snapshot" = no ] || without_snapshot "$1"
   record_failure "$1"
-  # A failed dump stops the deploy before anything changed: nothing to restore.
-  [ "$touched" = no ] && finish failed
   # After a first start there is nothing to restore, and nothing to protect: the
   # next release may follow, with any images.
   if [ "$(jget .ever_ran)" != true ]; then
@@ -1125,8 +1468,9 @@ deploy() {
   fi
   # note_risk wrote it: going back could cross a migration.
   if [ -n "$(jget .migration_risk.release)" ]; then
+    # Sets $b, the snapshot.
     hold_for_risk "deploy of release $1 failed after an image change; nothing restored"
-    warning="deploy of $1 failed after an image change: nothing restored, hold file written (dump ${b:-none}); see the runbook"
+    warning="deploy of $1 failed after an image change: nothing restored, hold file written (snapshot ${b:-none}); see the runbook"
     finish failed
   fi
   # What to restore: the release that ran before this attempt.
@@ -1141,7 +1485,7 @@ deploy() {
     prune
     finish failed
   fi
-  warning="restore of $cand failed: $(tail -n 1 "$work/msg")"
+  warning="restore of $cand failed: $said"
   jset '.previous = .running | .running = null'
   finish broken
 }
@@ -1175,11 +1519,15 @@ if [ "$cmd" = adopt ]; then
     | .previous = (if .running and .running.release != $r then .running
                    elif .previous.release == $r then null else .previous end)
     | .running = {release: $r, commit: $c, since: $at, images: $im}
-    | .failed -= [$r] | .ever_ran = true | del(.migration_risk)'
+    | .failed -= [$r] | .ever_ran = true
+    | del(.migration_risk, .snapshot_busy, .snapshot_cut)'
   link_current "$arg"
   prune
   finish running
 fi
+
+# 0. What a run that was killed during a snapshot left.
+after_cut_off
 
 # 1. Fetch the branch head into repo/, a bare repository this script owns.
 export GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=30
