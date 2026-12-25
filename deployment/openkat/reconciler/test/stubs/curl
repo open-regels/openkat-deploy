@@ -1,0 +1,12 @@
+#!/bin/sh
+# Test stub for `curl`, used by reconcile.bats. reconcile.sh makes no request
+# yet; this answers any with the HTTP status in $STUB_DIR/http_status (default
+# 200) once something was brought up. With nothing up the connection is
+# refused: curl then writes 000 and exits 7.
+printf 'curl %s\n' "$*" >>"$STUB_DIR/calls.log"
+
+if [ ! -f "$STUB_DIR/last_up" ]; then
+  printf '000'
+  exit 7
+fi
+printf '%s' "$(cat "$STUB_DIR/http_status" 2>/dev/null || echo 200)"

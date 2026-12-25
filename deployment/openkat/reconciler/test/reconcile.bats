@@ -1,0 +1,1628 @@
+#!/usr/bin/env bats
+# Tests for deployment/openkat/reconciler/reconcile.sh.
+# No network: the "GitHub repository" is a local bare repo, and `docker` and
+# `curl` are the stubs in test/stubs/, put first on PATH. The stubs log every
+# call to $STUB_DIR/calls.log and are driven by files in $STUB_DIR:
+#   daemon_down              `docker info` fails (daemon not reachable)
+#   up_fails_<release>       `docker compose ... up` for <release> fails
+#   up_fails_late_<release>  the same, but its containers do run afterwards
+#   up_heals, recreate_heals a plain `up`, or one with --force-recreate, removes
+#                            ps_health, ps_health_* and ps_state_*
+#   up_prints_secret         `docker compose ... up` fails, printing the file's
+#                            content as Compose prints a broken .env line
+#   stop_fails               `docker compose ... stop` fails; otherwise nothing
+#                            is up after it
+#   pull_fails_<release>     `docker compose ... pull` for <release> fails
+#   ps_health                the health `docker compose ps` reports for every
+#                            service with a health check (default: healthy once
+#                            something was brought up, else nothing)
+#   ps_health_<service>      the same, for one service
+#   ps_state_<service>       the state it reports for a service (default running)
+#   ps_missing_<service>     the service has no container
+#   dump_fails, dump_empty   `docker compose ... exec ... pg_dumpall` fails, or
+#                            writes nothing; it also fails when the service has
+#                            no container or does not run
+#   config_fails             `docker compose ... config --services` fails
+#   image_digest_<service>   the repo digest the image of the service's
+#                            container reports (default: the image pinned in
+#                            the compose.yml last brought up)
+#   http_status              what curl answers (reconcile.sh makes no request
+#                            yet)
+# Assumes git, jq, flock (util-linux) and coreutils are on PATH: this file
+# installs nothing. `sleep` is a stub too, so retries take no time.
+# Runs the script with `sh` (dash on Debian and Ubuntu).
+
+D1=1111111111111111111111111111111111111111111111111111111111111111
+OK_REF=docker.underdark.nl/librekat/openkat-rocky:v1.23.0@sha256:$D1
+PG_REF=postgres:15@sha256:2222222222222222222222222222222222222222222222222222222222222222
+XT_REF=docker.underdark.nl/librekat/xtdb-http-multinode:v1.1.2@sha256:3333333333333333333333333333333333333333333333333333333333333333
+RABBIT_REF=rabbitmq:3.12-management@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+CADDY_REF=caddy:2.11.9-alpine@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+# The fourteen services, in the order of the fixture and of the real file; and
+# those with a health check.
+SERVICES="rabbitmq postgres crux octopoes_api octopoes_api_worker octopoes_api_scanprofiles boefje normalizer rocky rocky_worker bytes katalogus scheduler caddy"
+CHECKED="rabbitmq postgres octopoes_api rocky bytes katalogus scheduler"
+
+# ok <image> [rocky ref]: the ref of OpenKAT image <image> (rocky, octopoes,
+# boefjes, bytes, mula), with the tag and digest of [rocky ref].
+ok() { local r=${2:-$OK_REF}; echo "${r/openkat-rocky/openkat-$1}"; }
+
+setup() {
+  SRC="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
+  SCRIPT="$SRC/reconcile.sh"
+  export STUB_DIR="$BATS_TEST_TMPDIR/stub"
+  mkdir -p "$STUB_DIR"
+  export PATH="$SRC/test/stubs:$PATH"
+  export OKAT_ROOT="$BATS_TEST_TMPDIR/opt"
+  export OKAT_REPO_URL="$BATS_TEST_TMPDIR/origin.git"
+  export OKAT_STATUS_FILE="$BATS_TEST_TMPDIR/www/deploy-status.json"
+  export OKAT_INSTALLED_RECONCILER="$SCRIPT"
+  unset OKAT_BRANCH OKAT_BASE_URL OKAT_HEALTH_TIMEOUT OKAT_KEEP_SNAPSHOTS
+  unset OKAT_VERIFY_TRIES OKAT_LOCK_WAIT
+  STATUS="$OKAT_STATUS_FILE"
+  mkdir -p "$OKAT_ROOT"
+  printf 'POSTGRES_PASSWORD=SECRET-MARKER-1\nBYTES_PASSWORD=SECRET-MARKER-2\n' >"$OKAT_ROOT/.env"
+
+  git init -q --bare "$OKAT_REPO_URL"
+  WORK="$BATS_TEST_TMPDIR/work"
+  git init -q "$WORK"
+  mkdir -p "$WORK/deployment/openkat/reconciler" "$WORK/deployment/openkat/static/.well-known"
+  cp "$SCRIPT" "$WORK/deployment/openkat/reconciler/reconcile.sh"
+  echo "Contact: mailto:security@example.invalid" >"$WORK/deployment/openkat/static/.well-known/security.txt"
+  write_compose
+  write_caddy
+}
+
+# write_compose [rocky ref] [postgres ref] [label] [xtdb ref]: compose.yml in
+# the shape of the real one, with all fourteen services. The other four OpenKAT
+# images get the tag and digest of [rocky ref].
+write_compose() {
+  local o=${1:-$OK_REF}
+  cat >"$WORK/deployment/openkat/compose.yml" <<EOF
+# ${3:-first}
+name: openkat
+
+x-common: &common
+  restart: unless-stopped
+
+services:
+  rabbitmq:
+    <<: *common
+    image: $RABBIT_REF
+    healthcheck:
+      test: ["CMD", "rabbitmqctl", "status"]
+  postgres:
+    image: ${2:-$PG_REF}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+  crux:
+    image: ${4:-$XT_REF}
+  octopoes_api:
+    image: $(ok octopoes "$o")
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:80/health"]
+  octopoes_api_worker:
+    image: $(ok octopoes "$o")
+  octopoes_api_scanprofiles:
+    image: $(ok octopoes "$o")
+  boefje:
+    image: $(ok boefjes "$o")
+  normalizer:
+    image: $(ok boefjes "$o")
+  rocky:
+    image: $o
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/en/login/"]
+  rocky_worker:
+    image: $o
+  bytes:
+    image: $(ok bytes "$o")
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+  katalogus:
+    image: $(ok boefjes "$o")
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+  scheduler:
+    image: $(ok mula "$o")
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+  caddy:
+    image: $CADDY_REF
+
+networks:
+  boefjes:
+    name: openkat_boefjes
+
+volumes:
+  postgres-data:
+  xtdb-data:
+  bytes-data:
+EOF
+}
+
+# write_caddy [label]: the Caddyfile.
+write_caddy() {
+  printf '# %s\nopenkat.example.invalid {\n\treverse_proxy rocky:8000\n}\n' "${1:-first}" \
+    >"$WORK/deployment/openkat/Caddyfile"
+}
+
+# set_image <service> <ref>: pin another image for one service.
+set_image() {
+  local f="$WORK/deployment/openkat/compose.yml"
+  awk -v svc="$1" -v ref="$2" '
+    /^  [a-z0-9_-]+:[ ]*$/ { s = $1; sub(":", "", s) }
+    s == svc && /^    image:/ { print "    image: " ref; next }
+    { print }' "$f" >"$f.new"
+  mv "$f.new" "$f"
+}
+
+# push <message>: commit the work tree as the new head of main; sets $SHA and $REL.
+push() {
+  git -C "$WORK" add -A
+  git -C "$WORK" -c user.name=t -c user.email=t@example.invalid commit -q -m "$1"
+  git -C "$WORK" push -q "$OKAT_REPO_URL" HEAD:refs/heads/main
+  SHA="$(git -C "$WORK" rev-parse HEAD)"
+  REL="$(release_of "$SHA")"
+}
+
+# release_of <commit>: the release id, by the formula in the plan; without the
+# static line when the commit has no static/.
+release_of() {
+  {
+    printf 'compose %s\ncaddy %s\n' \
+      "$(git -C "$WORK" rev-parse "$1:deployment/openkat/compose.yml")" \
+      "$(git -C "$WORK" rev-parse "$1:deployment/openkat/Caddyfile")"
+    if z=$(git -C "$WORK" rev-parse -q --verify "$1:deployment/openkat/static"); then
+      printf 'static %s\n' "$z"
+    fi
+  } | sha256sum | cut -c1-12
+}
+
+reconcile() { sh "$SCRIPT" "$@"; }
+st() { jq -r "$@" "$STATUS"; }
+state() { jq -r "$@" "$OKAT_ROOT/state.json"; }
+calls() { cat "$STUB_DIR/calls.log" 2>/dev/null || true; }
+ups() { calls | grep '^docker compose .* up ' || true; }
+dumps() { calls | grep '^docker compose .* exec .*pg_dumpall' || true; }
+clear_calls() { rm -f "$STUB_DIR/calls.log"; }
+# absent <grep args>: no match. Not `! grep`: bats ignores a failing `!` line
+# unless it is the last of its test.
+absent() { if grep "$@"; then return 1; fi; }
+
+# by_hand <release>: a person brings <release> up.
+by_hand() {
+  echo "$1" >"$STUB_DIR/last_up"
+  cp "$OKAT_ROOT/releases/$1/compose.yml" "$STUB_DIR/up_compose"
+  echo "$STUB_DIR/up_compose" >"$STUB_DIR/last_compose"
+}
+
+# deploy <message>: push and reconcile successfully.
+deploy() {
+  push "$1"
+  run reconcile
+  [ "$status" -eq 0 ]
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$REL" ]
+}
+
+# Another digest of the same versions, for an image change.
+D2=4444444444444444444444444444444444444444444444444444444444444444
+OK_REF2=docker.underdark.nl/librekat/openkat-rocky:v1.23.0@sha256:$D2
+XT_REF2=docker.underdark.nl/librekat/xtdb-http-multinode:v1.1.2@sha256:$D2
+PG_MINOR=postgres:15@sha256:5555555555555555555555555555555555555555555555555555555555555555
+PG_MAJOR=postgres:16@sha256:6666666666666666666666666666666666666666666666666666666666666666
+OK_NEWER=docker.underdark.nl/librekat/openkat-rocky:v1.24.0@sha256:7777777777777777777777777777777777777777777777777777777777777777
+# okv <tag> [image]: an OpenKAT ref with this tag; xtv <tag>: an XTDB one.
+okv() { echo "docker.underdark.nl/librekat/openkat-${2:-rocky}:$1@sha256:8888888888888888888888888888888888888888888888888888888888888888"; }
+xtv() { echo "docker.underdark.nl/librekat/xtdb-http-multinode:$1@sha256:9999999999999999999999999999999999999999999999999999999999999999"; }
+# digest <n>: a digest of one repeated digit.
+digest() { printf "$1%.0s" $(seq 64); }
+
+@test "first run deploys the release and reports running" {
+  push first
+  run reconcile
+  [ "$status" -eq 0 ]
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$REL" ]
+  [ "$(st .running.commit)" = "$SHA" ]
+  [ "$(st .target.release)" = "$REL" ]
+  [ "$(ups | wc -l)" -eq 1 ]
+  [ "$(readlink "$OKAT_ROOT/current")" = "releases/$REL" ]
+  [ "$(st .running.images.rocky.ref)" = "$OK_REF" ]
+  [ "$(st .running.images.rocky.digest)" = "docker.underdark.nl/librekat/openkat-rocky@sha256:$D1" ]
+  [ "$(st .running.images.octopoes.ref)" = "$(ok octopoes)" ]
+  [ "$(st .running.images.boefjes.ref)" = "$(ok boefjes)" ]
+  [ "$(st .running.images.bytes.ref)" = "$(ok bytes)" ]
+  [ "$(st .running.images.mula.ref)" = "$(ok mula)" ]
+  [ "$(st .running.images.mula.digest)" = "docker.underdark.nl/librekat/openkat-mula@sha256:$D1" ]
+  [ "$(st .running.images.postgres.ref)" = "$PG_REF" ]
+  [ "$(st .running.images.xtdb.ref)" = "$XT_REF" ]
+  [ "$(st '.running.images | keys | join(" ")')" = "boefjes bytes mula octopoes postgres rocky xtdb" ]
+  [ "$(st .reconciler.matches_repo)" = true ]
+}
+
+@test "the status says when services that share an image pin or run different ones" {
+  deploy first
+  [ "$(st '[.running.images[] | has("differs")] | any')" = false ]
+  write_compose "" "" second
+  set_image katalogus "$(ok boefjes "$OK_REF2")"
+  # normalizer pins the same as boefje, but runs another digest.
+  echo "docker.underdark.nl/librekat/openkat-boefjes@sha256:$(digest e)" >"$STUB_DIR/image_digest_normalizer"
+  deploy second
+  [ "$(st '.running.images | keys | join(" ")')" = "boefjes bytes mula octopoes postgres rocky xtdb" ]
+  [ "$(st .running.images.boefjes.ref)" = "$(ok boefjes)" ]
+  [ "$(st '.running.images.boefjes.differs | keys | join(" ")')" = "katalogus normalizer" ]
+  [ "$(st .running.images.boefjes.differs.katalogus.ref)" = "$(ok boefjes "$OK_REF2")" ]
+  [ "$(st .running.images.boefjes.differs.katalogus.digest)" = "docker.underdark.nl/librekat/openkat-boefjes@sha256:$D2" ]
+  [ "$(st .running.images.boefjes.differs.normalizer.ref)" = "$(ok boefjes)" ]
+  [ "$(st .running.images.boefjes.differs.normalizer.digest)" = "docker.underdark.nl/librekat/openkat-boefjes@sha256:$(digest e)" ]
+  [ "$(st '[.running.images[] | has("differs")] | map(select(.)) | length')" -eq 1 ]
+}
+
+@test "a release directory holds compose.yml, the Caddyfile and static/, nothing else" {
+  push first
+  reconcile
+  [ "$(cd "$OKAT_ROOT/releases/$REL" && find . | sort | tr '\n' ' ')" = ". ./Caddyfile ./compose.yml ./static ./static/.well-known ./static/.well-known/security.txt " ]
+  cmp "$WORK/deployment/openkat/Caddyfile" "$OKAT_ROOT/releases/$REL/Caddyfile"
+}
+
+@test "release-id prints the release id of a commit" {
+  push first
+  run sh -c "cd '$WORK' && sh '$SCRIPT' release-id $SHA"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$REL" ]
+}
+
+@test "a commit without a Caddyfile has no release id, and changes nothing" {
+  deploy first
+  first=$REL
+  git -C "$WORK" rm -q deployment/openkat/Caddyfile
+  git -C "$WORK" -c user.name=t -c user.email=t@example.invalid commit -q -m "no caddyfile"
+  git -C "$WORK" push -q "$OKAT_REPO_URL" HEAD:refs/heads/main
+  sha=$(git -C "$WORK" rev-parse HEAD)
+  run sh -c "cd '$WORK' && sh '$SCRIPT' release-id $sha"
+  [ "$status" -eq 1 ]
+  clear_calls
+  run reconcile
+  [ "$status" -eq 0 ]
+  [ -z "$(ups)" ]
+  [ "$(st .running.release)" = "$first" ]
+  [[ "$(st .warning)" == *"no deployment/openkat/Caddyfile, nothing changed" ]]
+}
+
+@test "a merge outside compose.yml and the Caddyfile changes nothing" {
+  deploy first
+  first=$REL
+  clear_calls
+  echo docs >"$WORK/README.md"
+  push "readme only"
+  [ "$REL" = "$first" ]
+  run reconcile
+  [ "$status" -eq 0 ]
+  [ -z "$(ups)" ]
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$first" ]
+  [ "$(st .target.commit)" = "$SHA" ]
+  # Nor do the reconciler, the tests or anything else under deployment/openkat.
+  echo "# changed" >>"$WORK/deployment/openkat/reconciler/reconcile.sh"
+  mkdir -p "$WORK/deployment/openkat/test"
+  echo test >"$WORK/deployment/openkat/test/x.bats"
+  push "unrelated"
+  [ "$REL" = "$first" ]
+  run reconcile
+  [ -z "$(ups)" ]
+  [ "$(st .running.release)" = "$first" ]
+}
+
+@test "a change to the Caddyfile alone is a new release" {
+  deploy first
+  first=$REL
+  write_caddy second
+  clear_calls
+  deploy second
+  second=$REL
+  [ "$second" != "$first" ]
+  [ "$(ups | wc -l)" -eq 1 ]
+  [ -z "$(dumps)" ] # no image changed
+  grep -q '^# second' "$OKAT_ROOT/releases/$second/Caddyfile"
+  # A failed one restores the release before it: no image changed.
+  write_caddy third
+  push third
+  touch "$STUB_DIR/up_fails_$REL"
+  clear_calls
+  run reconcile
+  [ "$status" -eq 0 ]
+  [ -z "$(dumps)" ]
+  [ "$(ups | wc -l)" -eq 2 ]
+  ups | tail -n 1 | grep -q "releases/$second/compose.yml"
+  [ "$(st .state)" = failed ]
+  [ "$(st .last_attempt.result)" = restored ]
+  [ "$(st .running.release)" = "$second" ]
+  [ ! -e "$OKAT_ROOT/hold" ]
+}
+
+@test "a change to static/ alone is a new release" {
+  deploy first
+  first=$REL
+  echo "Expires: 2030-01-01T00:00:00.000Z" >>"$WORK/deployment/openkat/static/.well-known/security.txt"
+  clear_calls
+  deploy "security.txt renewed"
+  [ "$REL" != "$first" ]
+  [ "$(ups | wc -l)" -eq 1 ]
+  [ -z "$(dumps)" ] # no image changed
+  grep -q '^Expires: 2030' "$OKAT_ROOT/releases/$REL/static/.well-known/security.txt"
+  # A new file there is one too.
+  second=$REL
+  echo "hello" >"$WORK/deployment/openkat/static/robots.txt"
+  deploy robots
+  [ "$REL" != "$second" ]
+}
+
+@test "a commit without static/ still has a release id, without the static line, and deploys an empty static/" {
+  rm -r "$WORK/deployment/openkat/static"
+  push "no static"
+  [ "$REL" = "$(printf 'compose %s\ncaddy %s\n' "$(git -C "$WORK" rev-parse "$SHA:deployment/openkat/compose.yml")" \
+    "$(git -C "$WORK" rev-parse "$SHA:deployment/openkat/Caddyfile")" | sha256sum | cut -c1-12)" ]
+  run sh -c "cd '$WORK' && sh '$SCRIPT' release-id $SHA"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$REL" ]
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$REL" ]
+  [ -d "$OKAT_ROOT/releases/$REL/static" ]
+  [ -z "$(ls -A "$OKAT_ROOT/releases/$REL/static")" ]
+}
+
+@test "a held run deploys nothing" {
+  deploy first
+  printf 'manual restore\nmore detail\n' >"$OKAT_ROOT/hold"
+  clear_calls
+  write_compose "$OK_REF2" "" second
+  push second
+  run reconcile
+  [ "$status" -eq 0 ]
+  [ -z "$(ups)" ]
+  [ -z "$(dumps)" ]
+  [ "$(st .state)" = held ]
+  [ "$(st .hold_reason)" = "manual restore" ]
+  [ "$(st .target.commit)" = "$SHA" ]
+}
+
+@test "removing the hold file hands control back" {
+  deploy first
+  echo "manual work" >"$OKAT_ROOT/hold"
+  write_compose "" "" second
+  push second
+  run reconcile
+  [ "$(st .state)" = held ]
+  rm "$OKAT_ROOT/hold"
+  run reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$REL" ]
+  [ "$(st .hold_reason)" = null ]
+}
+
+@test "the status holds no .env value" {
+  deploy first
+  absent -q SECRET-MARKER "$STATUS"
+  absent -q SECRET-MARKER "$OKAT_ROOT/state.json"
+}
+
+@test "a run that finds the lock held leaves" {
+  deploy first
+  before=$(cat "$STATUS")
+  write_compose "" "" second
+  push second
+  clear_calls
+  run sh -c "flock -n 9 && sh '$SCRIPT'" 9>"$OKAT_ROOT/reconcile.lock"
+  [ "$status" -eq 0 ]
+  [ -z "$(calls)" ]
+  [ "$(cat "$STATUS")" = "$before" ]
+}
+
+@test "a failed fetch changes nothing and says so" {
+  deploy first
+  clear_calls
+  export OKAT_REPO_URL="$BATS_TEST_TMPDIR/missing.git"
+  run reconcile
+  [ "$status" -eq 0 ]
+  [ -z "$(ups)" ]
+  [ "$(st .state)" = running ]
+  case "$(st .warning)" in "fetch of main"*) ;; *) false ;; esac
+}
+
+@test "the daemon down changes nothing" {
+  deploy first
+  write_compose "" "" second
+  push second
+  touch "$STUB_DIR/daemon_down"
+  clear_calls
+  run reconcile
+  [ "$status" -eq 0 ]
+  [ -z "$(ups)" ]
+  [ "$(st .warning)" = "docker daemon not reachable, nothing changed" ]
+}
+
+@test "bad usage exits 2" {
+  run reconcile nonsense
+  [ "$status" -eq 2 ]
+  OKAT_BASE_URL=127.0.0.1:8000 run reconcile
+  [ "$status" -eq 2 ]
+  OKAT_KEEP_SNAPSHOTS=five run reconcile
+  [ "$status" -eq 2 ]
+}
+
+@test "an image change dumps first, then brings the release up" {
+  deploy first
+  clear_calls
+  write_compose "$OK_REF2" "" second
+  push second
+  run reconcile
+  [ "$status" -eq 0 ]
+  [ "$(st .running.release)" = "$REL" ]
+  dump_line=$(calls | grep -n 'pg_dumpall' | cut -d: -f1)
+  up_line=$(calls | grep -n ' up ' | cut -d: -f1)
+  [ -n "$dump_line" ] && [ -n "$up_line" ] && [ "$dump_line" -lt "$up_line" ]
+  f="$OKAT_ROOT/backups/$(st .last_backup.file)"
+  [ -s "$f" ]
+  [ "$(stat -c %a "$f")" = 600 ]
+  [ "$(stat -c %a "$OKAT_ROOT/backups")" = 700 ]
+}
+
+@test "a change without an image change takes no dump" {
+  deploy first
+  clear_calls
+  write_compose "" "" second
+  set_image caddy "caddy:2.11.9-alpine@sha256:$(digest c)"
+  set_image rabbitmq "rabbitmq:3.12-management@sha256:$(digest d)"
+  deploy second
+  [ "$(ups | wc -l)" -eq 1 ]
+  [ -z "$(dumps)" ]
+  [ "$(st .last_backup)" = null ]
+}
+
+@test "a failed dump stops the deploy" {
+  deploy first
+  first=$REL
+  touch "$STUB_DIR/dump_fails"
+  clear_calls
+  write_compose "$OK_REF2" "" second
+  push second
+  run reconcile
+  [ "$status" -eq 0 ]
+  [ -z "$(ups)" ]
+  [ "$(st .state)" = failed ]
+  [ "$(st .running.release)" = "$first" ]
+  case "$(st .last_attempt.error)" in *dump*) ;; *) false ;; esac
+}
+
+@test "a dump of a PostgreSQL that does not run fails, and stops the deploy" {
+  deploy first
+  first=$REL
+  echo exited >"$STUB_DIR/ps_state_postgres"
+  clear_calls
+  write_compose "$OK_REF2" "" second
+  push second
+  reconcile
+  [ "$(dumps | wc -l)" -eq 1 ]
+  [ -z "$(ups)" ]
+  [ "$(st .state)" = failed ]
+  [ "$(st .running.release)" = "$first" ]
+  [[ "$(st .last_attempt.error)" == *"database dump failed"* ]]
+  [ -z "$(find "$OKAT_ROOT/backups" -type f)" ]
+}
+
+@test "an empty dump stops the deploy" {
+  deploy first
+  first=$REL
+  touch "$STUB_DIR/dump_empty"
+  clear_calls
+  write_compose "$OK_REF2" "" second
+  push second
+  run reconcile
+  [ -z "$(ups)" ]
+  [ "$(st .state)" = failed ]
+  [ "$(st .running.release)" = "$first" ]
+  case "$(st .last_attempt.error)" in *dump*) ;; *) false ;; esac
+  [ -z "$(find "$OKAT_ROOT/backups" -type f -size 0)" ]
+}
+
+@test "only the newest five dumps are kept" {
+  deploy first
+  for n in 2 3 4 5 6 7; do
+    write_compose "docker.underdark.nl/librekat/openkat-rocky:v1.23.0@sha256:$(digest "$n")" "" "change $n"
+    deploy "change $n"
+  done
+  [ "$(find "$OKAT_ROOT/backups" -type f | wc -l)" -eq 5 ]
+  [ -f "$OKAT_ROOT/backups/$(st .last_backup.file)" ]
+}
+
+# fail_next [rocky ref] [postgres ref] [xtdb ref]: push a change with these
+# images whose `up` fails; sets $FIRST to the release that ran before.
+fail_next() {
+  deploy first
+  FIRST=$REL
+  write_compose "${1:-}" "${2:-}" second "${3:-}"
+  push second
+  touch "$STUB_DIR/up_fails_$REL"
+  clear_calls
+  run reconcile
+  [ "$status" -eq 0 ]
+}
+
+@test "a failed deploy with unchanged images restores the previous release" {
+  fail_next
+  [ "$(ups | wc -l)" -eq 2 ]
+  ups | tail -n 1 | grep -q "releases/$FIRST/compose.yml"
+  [ "$(st .state)" = failed ]
+  [ "$(st .running.release)" = "$FIRST" ]
+  [ "$(st .last_attempt.release)" = "$REL" ]
+  [ "$(st .last_attempt.result)" = restored ]
+  [ ! -e "$OKAT_ROOT/hold" ]
+  [ "$(readlink "$OKAT_ROOT/current")" = "releases/$FIRST" ]
+}
+
+@test "a failed deploy after an OpenKAT digest change restores nothing and holds" {
+  fail_next "$OK_REF2"
+  [ "$(ups | wc -l)" -eq 1 ]
+  [ "$(st .state)" = failed ]
+  [ "$(st .running)" = null ]
+  [ "$(st .previous.release)" = "$FIRST" ]
+  [ -e "$OKAT_ROOT/hold" ]
+  grep -q "$(st .last_backup.file)" "$OKAT_ROOT/hold"
+  case "$(st .warning)" in *hold*) ;; *) false ;; esac
+  [ "$(state .migration_risk.images.rocky)" = "$OK_REF2" ]
+}
+
+# one_service_fails <service> <ref>: a failed deploy that changes the image of
+# this service alone takes a dump, restores nothing and holds.
+one_service_fails() {
+  deploy first
+  first=$REL
+  write_compose "" "" second
+  set_image "$1" "$2"
+  push second
+  touch "$STUB_DIR/up_fails_$REL"
+  clear_calls
+  reconcile
+  [ "$(dumps | wc -l)" -eq 1 ]
+  [ "$(ups | wc -l)" -eq 1 ]
+  [ "$(st .state)" = failed ]
+  [ "$(st .last_attempt.result)" = failed ]
+  [ "$(st .running)" = null ]
+  [ "$(st .previous.release)" = "$first" ]
+  grep -q "$(st .last_backup.file)" "$OKAT_ROOT/hold"
+  [ "$(state ".migration_risk.images.$1")" = "$2" ]
+}
+
+@test "a failed deploy after a digest change of bytes alone restores nothing and holds" {
+  one_service_fails bytes "$(ok bytes "$OK_REF2")"
+}
+
+@test "a failed deploy after a digest change of katalogus alone restores nothing and holds" {
+  one_service_fails katalogus "$(ok boefjes "$OK_REF2")"
+}
+
+@test "a failed deploy after a digest change of rocky_worker alone restores nothing and holds" {
+  one_service_fails rocky_worker "$OK_REF2"
+}
+
+# add_service <service> <ref>: one more service, before caddy.
+add_service() {
+  local f="$WORK/deployment/openkat/compose.yml"
+  awk -v svc="$1" -v ref="$2" '
+    /^  caddy:/ { print "  " svc ":"; print "    image: " ref }
+    { print }' "$f" >"$f.new"
+  mv "$f.new" "$f"
+}
+
+@test "a service added or removed with an image that owns data counts as an image change" {
+  deploy first
+  add_service katalogus_two "$(ok boefjes)"
+  clear_calls
+  deploy added
+  [ "$(dumps | wc -l)" -eq 1 ]
+  write_compose
+  push removed
+  touch "$STUB_DIR/up_fails_$REL"
+  clear_calls
+  reconcile
+  [ "$(dumps | wc -l)" -eq 1 ]
+  [ "$(ups | wc -l)" -eq 1 ]
+  [ -e "$OKAT_ROOT/hold" ]
+}
+
+@test "a failed deploy after an XTDB ref change restores nothing and holds" {
+  fail_next "" "" "$XT_REF2"
+  [ "$(ups | wc -l)" -eq 1 ]
+  [ "$(st .state)" = failed ]
+  [ "$(st .running)" = null ]
+  [ "$(st .previous.release)" = "$FIRST" ]
+  [ -e "$OKAT_ROOT/hold" ]
+  grep -q "$(st .last_backup.file)" "$OKAT_ROOT/hold"
+  [ "$(state .migration_risk.images.crux)" = "$XT_REF2" ]
+}
+
+@test "while held, an unhealthy stack is not re-applied" {
+  fail_next "$OK_REF2"
+  echo unhealthy >"$STUB_DIR/ps_health"
+  clear_calls
+  run reconcile
+  [ "$status" -eq 0 ]
+  [ -z "$(ups)" ]
+  [ "$(st .state)" = held ]
+}
+
+@test "a PostgreSQL digest change restores nothing and holds" {
+  fail_next "" "$PG_MINOR"
+  [ "$(ups | wc -l)" -eq 1 ]
+  [ "$(st .state)" = failed ]
+  [ "$(st .running)" = null ]
+  [ "$(st .previous.release)" = "$FIRST" ]
+  [ -e "$OKAT_ROOT/hold" ]
+  grep -q "$(st .last_backup.file)" "$OKAT_ROOT/hold"
+  [ "$(state .migration_risk.images.postgres)" = "$PG_MINOR" ]
+  # Nor does main going back to the old digest start the old release.
+  rm "$OKAT_ROOT/hold"
+  write_compose
+  push back
+  [ "$REL" = "$FIRST" ]
+  clear_calls
+  reconcile
+  [ -z "$(ups)" ]
+  [ "$(st .state)" = failed ]
+  case "$(st .warning)" in *adopt*) ;; *) false ;; esac
+}
+
+@test "a PostgreSQL major change restores nothing and holds" {
+  fail_next "" "$PG_MAJOR"
+  [ "$(ups | wc -l)" -eq 1 ]
+  [ -e "$OKAT_ROOT/hold" ]
+  [ "$(st .state)" = failed ]
+  [ "$(state .migration_risk.images.postgres)" = "$PG_MAJOR" ]
+}
+
+@test "a failed release is not retried until retry" {
+  fail_next
+  second=$REL
+  clear_calls
+  run reconcile
+  [ -z "$(ups)" ]
+  [ "$(st .state)" = failed ]
+  rm "$STUB_DIR/up_fails_$second"
+  run reconcile retry "$second"
+  [ "$status" -eq 0 ]
+  run reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$second" ]
+}
+
+@test "retry and adopt refuse an unknown release" {
+  deploy first
+  run reconcile retry 0123456789ab
+  [ "$status" -eq 2 ]
+  run reconcile adopt 0123456789ab
+  [ "$status" -eq 2 ]
+  run reconcile adopt "not-an-id"
+  [ "$status" -eq 2 ]
+}
+
+@test "adopt records a release brought up by hand" {
+  fail_next "$OK_REF2"
+  second=$REL
+  by_hand "$FIRST"
+  run reconcile adopt "$FIRST"
+  [ "$status" -eq 0 ]
+  [ "$(st .running.release)" = "$FIRST" ]
+  [ "$(st .state)" = running ]
+  [ "$(readlink "$OKAT_ROOT/current")" = "releases/$FIRST" ]
+  rm "$OKAT_ROOT/hold"
+  clear_calls
+  run reconcile
+  # main still defines the failed release: it is not retried, and what runs is kept.
+  [ -z "$(ups)" ]
+  [ "$(st .state)" = failed ]
+  [ "$(st .running.release)" = "$FIRST" ]
+  [ "$(st .target.release)" = "$second" ]
+}
+
+@test "adopt refuses a release that is not healthy" {
+  fail_next "$OK_REF2"
+  by_hand "$FIRST"
+  echo unhealthy >"$STUB_DIR/ps_health"
+  run reconcile adopt "$FIRST"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"not healthy or not running"* ]]
+  [ "$(st .running)" = null ]
+}
+
+@test "a failed restore is broken" {
+  deploy first
+  touch "$STUB_DIR/up_fails_$REL"
+  write_compose "" "" second
+  push second
+  touch "$STUB_DIR/up_fails_$REL"
+  run reconcile
+  [ "$status" -eq 0 ]
+  [ "$(st .state)" = broken ]
+  [ "$(st .running)" = null ]
+  case "$(st .warning)" in "restore of"*) ;; *) false ;; esac
+}
+
+@test "a failed target keeps an unhealthy running release re-applied" {
+  fail_next
+  echo unhealthy >"$STUB_DIR/ps_health"
+  clear_calls
+  run reconcile
+  [ "$status" -eq 0 ]
+  ups | grep -q "releases/$FIRST/compose.yml"
+  [ -z "$(dumps)" ]
+  case "$(st .warning)" in *"re-appl"*) ;; *) false ;; esac
+}
+
+@test "releases are pruned to running and previous" {
+  deploy first
+  write_compose "" "" second
+  deploy second
+  second=$REL
+  write_compose "" "" third
+  deploy third
+  [ "$(find "$OKAT_ROOT/releases" -mindepth 1 -maxdepth 1 | wc -l)" -eq 2 ]
+  [ -d "$OKAT_ROOT/releases/$second" ]
+  [ -d "$OKAT_ROOT/releases/$REL" ]
+}
+
+@test "a failed up that prints a secret does not publish it" {
+  deploy first
+  echo SECRET-MARKER-2 >"$STUB_DIR/up_prints_secret"
+  write_compose "" "" second
+  push second
+  run reconcile
+  [ "$status" -eq 0 ]
+  absent -q SECRET-MARKER "$STATUS"
+  absent -q SECRET-MARKER "$OKAT_ROOT/state.json"
+  case "$(st .last_attempt.error)" in *"compose up"*journal*) ;; *) false ;; esac
+  # The raw output goes to the journal (stderr) instead.
+  case "$output" in *SECRET-MARKER-2*) ;; *) false ;; esac
+}
+
+@test "a .env value that reaches a published string is redacted" {
+  deploy first
+  export OKAT_REPO_URL="$BATS_TEST_TMPDIR/SECRET-MARKER-1/missing.git"
+  run reconcile
+  [ "$status" -eq 0 ]
+  absent -q SECRET-MARKER-1 "$STATUS"
+  case "$(st .warning)" in *redacted*) ;; *) false ;; esac
+}
+
+@test "an unhealthy running release whose re-apply fails is neither rolled back nor held" {
+  write_compose "" "" first
+  deploy first
+  first=$REL
+  write_compose "$OK_REF2" "" second
+  deploy second
+  second=$REL
+  echo unhealthy >"$STUB_DIR/ps_health"
+  clear_calls
+  run reconcile
+  [ "$status" -eq 0 ]
+  [ -z "$(ups | grep -v "releases/$second/")" ]
+  [ ! -e "$OKAT_ROOT/hold" ]
+  [ "$(st .running.release)" = "$second" ]
+  [ "$(state '.failed | length')" -eq 0 ]
+  [ "$(st .state)" = failed ]
+  [ "$(st .last_attempt.result)" = reapply-failed ]
+  rm "$STUB_DIR/ps_health"
+  run reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$second" ]
+}
+
+@test "a failed pull waits: no dump, no hold, not marked failed" {
+  deploy first
+  first=$REL
+  write_compose "$OK_REF2" "" second
+  push second
+  touch "$STUB_DIR/pull_fails_$REL"
+  clear_calls
+  run reconcile
+  [ "$status" -eq 0 ]
+  [ -z "$(ups)" ]
+  [ -z "$(dumps)" ]
+  [ ! -e "$OKAT_ROOT/hold" ]
+  [ "$(state '.failed | length')" -eq 0 ]
+  [ "$(st .state)" = waiting ]
+  [ "$(st .running.release)" = "$first" ]
+  case "$(st .warning)" in "pull of"*) ;; *) false ;; esac
+  rm "$STUB_DIR/pull_fails_$REL"
+  run reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$REL" ]
+}
+
+@test "after a failure with an image change, a revert is refused until adopt" {
+  fail_next "$OK_REF2"
+  second=$REL
+  rm "$OKAT_ROOT/hold"
+  write_compose "" "" "revert"
+  push revert
+  clear_calls
+  run reconcile
+  [ "$status" -eq 0 ]
+  [ -z "$(ups)" ]
+  [ -z "$(dumps)" ]
+  [ "$(st .state)" = failed ]
+  case "$(st .warning)" in *adopt*) ;; *) false ;; esac
+  # Forward, with the new OpenKAT images, is allowed.
+  write_compose "$OK_REF2" "" "forward fix"
+  push "forward fix"
+  run reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$REL" ]
+}
+
+@test "adopt waits for a busy run, and says so when it gives up" {
+  deploy first
+  export OKAT_LOCK_WAIT=1
+  run sh -c "flock -n 9 && sh '$SCRIPT' adopt $REL" 9>"$OKAT_ROOT/reconcile.lock"
+  [ "$status" -eq 1 ]
+  case "$output" in *busy*) ;; *) false ;; esac
+}
+
+@test "the first run deploys without a dump" {
+  push first; reconcile
+  [ "$(st .state)" = running ]; [ -z "$(dumps)" ]
+}
+
+@test "after a first start that failed, the next release deploys without a dump" {
+  push first; touch "$STUB_DIR/up_fails_$REL"; reconcile
+  [ "$(st .state)" = failed ]; [ ! -e "$OKAT_ROOT/hold" ]
+  write_compose "$OK_REF2" "$PG_REF" second; push second; reconcile
+  [ "$(st .state)" = running ]; [ -z "$(dumps)" ]
+}
+
+@test "after a first start that failed, a release with other images deploys" {
+  push first
+  touch "$STUB_DIR/up_fails_$REL"
+  reconcile
+  [ "$(st .state)" = failed ]
+  [ "$(st .running)" = null ]
+  [ "$(state .migration_risk)" = null ]
+  [ "$(state .ever_ran)" = false ]
+  write_compose "$OK_REF2" "$PG_MAJOR" second "$XT_REF2"
+  push second
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$REL" ]
+}
+
+@test "once a release has run, an image change dumps first" {
+  deploy first; write_compose "$OK_REF2" "$PG_REF" second; push second; reconcile
+  [ "$(st .state)" = running ]; [ "$(dumps | wc -l)" -eq 1 ]
+  [ "$(dumps)" = "docker compose -p openkat -f $OKAT_ROOT/releases/$REL/compose.yml --env-file $OKAT_ROOT/.env exec -T postgres pg_dumpall -U postgres" ]
+}
+
+@test "a failed deploy does not clear ever_ran: the next one still needs its dump" {
+  fail_next "$OK_REF2"
+  [ "$(st .running)" = null ]
+  [ "$(state .ever_ran)" = true ]
+  rm "$OKAT_ROOT/hold"
+  rm "$OKAT_ROOT"/backups/*.sql # with it, the run would wait (below)
+  write_compose "$OK_REF2" "" "forward fix"
+  push "forward fix"
+  touch "$STUB_DIR/dump_fails"
+  clear_calls
+  reconcile
+  [ -z "$(ups)" ]
+  [ "$(st .state)" = failed ]
+  case "$(st .last_attempt.error)" in *dump*) ;; *) false ;; esac
+}
+
+@test "the state never names a running release without ever_ran" {
+  # A run can be killed between two writes of state.json: look at each of them.
+  mkdir "$BATS_TEST_TMPDIR/bin"
+  cat >"$BATS_TEST_TMPDIR/bin/mv" <<EOF
+#!/bin/sh
+$(command -v mv) "\$@" || exit 1
+case "\$*" in *state.json) jq -c '[.running != null, .ever_ran]' "$OKAT_ROOT/state.json" >>"$STUB_DIR/writes" ;; esac
+EOF
+  chmod +x "$BATS_TEST_TMPDIR/bin/mv"
+  export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+  deploy first
+  grep -qxF '[true,true]' "$STUB_DIR/writes"
+  absent -xF '[true,false]' "$STUB_DIR/writes"
+}
+
+@test "after adopt, an image change dumps first" {
+  push first
+  touch "$STUB_DIR/up_fails_$REL"
+  reconcile
+  # A person brings the same release up by hand.
+  by_hand "$REL"
+  reconcile adopt "$REL"
+  [ "$(st .state)" = running ]
+  [ "$(state .ever_ran)" = true ]
+  write_compose "$OK_REF2" "" second
+  deploy second
+  [ "$(dumps | wc -l)" -eq 1 ]
+}
+
+@test "the images are pulled before the dump and the up" {
+  deploy first
+  write_compose "$OK_REF2" "" second
+  clear_calls
+  deploy second
+  order=$(calls | sed -n 's/^docker compose .* pull .*/pull/p; s/^docker compose .* exec .*pg_dumpall.*/dump/p; s/^docker compose .* up .*/up/p' | tr '\n' ' ')
+  [ "$order" = "pull dump up " ]
+}
+
+@test "no run ever removes a volume" {
+  deploy first; run calls; [[ "$output" != *" down"* ]]; [[ "$output" != *"volume rm"* ]]
+}
+
+@test "every docker call that changes something names project openkat" {
+  fail_next # a deploy, a failed deploy and a restore
+  reconcile adopt "$FIRST"
+  echo unhealthy >"$STUB_DIR/ps_health" # and a re-apply
+  reconcile
+  [ "$(ups | wc -l)" -ge 3 ]
+  # What is left after the read-only calls and the project's own.
+  run sh -c "grep '^docker ' '$STUB_DIR/calls.log' | grep -v -e '^docker info' -e '^docker inspect ' -e '^docker image inspect ' \\
+    -e '^docker compose -p openkat -f $OKAT_ROOT/releases/'"
+  [ -z "$output" ]
+  run calls
+  [[ "$output" != *" down"* ]]
+  [[ "$output" != *" -v"* ]]
+}
+
+@test "the real compose.yml deploys, and its images are read" {
+  cp "$SRC/../compose.yml" "$WORK/deployment/openkat/compose.yml"
+  cp "$SRC/../Caddyfile" "$WORK/deployment/openkat/Caddyfile"
+  deploy real
+  for k in rocky octopoes boefjes bytes mula; do
+    [[ "$(st ".running.images.$k.ref")" == docker.underdark.nl/librekat/openkat-*:v*@sha256:* ]]
+    [[ "$(st ".running.images.$k.digest")" == docker.underdark.nl/librekat/openkat-*@sha256:* ]]
+  done
+  [[ "$(st .running.images.postgres.ref)" == postgres:*@sha256:* ]]
+  [[ "$(st .running.images.xtdb.ref)" == docker.underdark.nl/librekat/xtdb-http-multinode:v*@sha256:* ]]
+  [ "$(st '.running.images | keys | join(" ")')" = "boefjes bytes mula octopoes postgres rocky xtdb" ]
+  [ "$(st '[.running.images[].digest | select(. == null)] | length')" -eq 0 ]
+}
+
+@test "the real compose.yml: its fourteen services and its seven health checks are read" {
+  cp "$SRC/../compose.yml" "$WORK/deployment/openkat/compose.yml"
+  deploy real
+  # Every service unhealthy that can be: exactly the seven with a health check are recreated.
+  echo unhealthy >"$STUB_DIR/ps_health"
+  touch "$STUB_DIR/recreate_heals"
+  clear_calls
+  reconcile
+  [ "$(st .state)" = running ]
+  [[ "$(ups | tail -n 1)" == *" --force-recreate --no-deps $CHECKED" ]]
+  # And a service without one that has exited is found as well.
+  echo exited >"$STUB_DIR/ps_state_octopoes_api_scanprofiles"
+  touch "$STUB_DIR/recreate_heals"
+  clear_calls
+  reconcile
+  [[ "$(ups | tail -n 1)" == *" --force-recreate --no-deps octopoes_api_scanprofiles" ]]
+  # adopt checks the image of every one of the fourteen.
+  run reconcile adopt "$REL"
+  [ "$status" -eq 0 ]
+  [ "$(calls | grep -c '^docker compose .* ps -a -q ')" -ge 14 ]
+  for s in $SERVICES; do calls | grep -q "^docker compose .* ps -a -q $s\$"; done
+}
+
+# --- What verification asks of the services ---
+
+@test "a release is verified when every service with a health check is healthy and every other one runs" {
+  push first
+  reconcile
+  [ "$(st .state)" = running ]
+  # One `compose ps` answers for all fourteen.
+  [ "$(calls | grep -c '^docker compose .* ps -a --format json$')" -eq 1 ]
+}
+
+@test "a service without a health check that is not running fails verification" {
+  push first
+  echo exited >"$STUB_DIR/ps_state_crux"
+  reconcile
+  [ "$(st .state)" = failed ]
+  [[ "$(st .last_attempt.error)" == *"not healthy or not running in release $REL: crux (exited)" ]]
+}
+
+@test "a service with a health check that is only running fails verification" {
+  push first
+  echo starting >"$STUB_DIR/ps_health_scheduler"
+  reconcile
+  [ "$(st .state)" = failed ]
+  [[ "$(st .last_attempt.error)" == *": scheduler (starting, running)" ]]
+}
+
+@test "a service without a container fails verification, and every fault is named" {
+  push first
+  touch "$STUB_DIR/ps_missing_caddy"
+  echo unhealthy >"$STUB_DIR/ps_health_rocky"
+  reconcile
+  [ "$(st .state)" = failed ]
+  [[ "$(st .last_attempt.error)" == *": rocky (unhealthy, running), caddy (no container)" ]]
+}
+
+# --- An older image never starts on data a newer one may have changed ---
+
+# killed_after_up: a run that is killed (-9) as soon as `docker compose up` is done.
+killed_after_up() {
+  mkdir -p "$BATS_TEST_TMPDIR/kill"
+  printf '#!/bin/sh\n"%s" "$@"; r=$?\ncase " $* " in *" up "*) kill -9 $PPID ;; esac\nexit $r\n' \
+    "$SRC/test/stubs/docker" >"$BATS_TEST_TMPDIR/kill/docker"
+  chmod +x "$BATS_TEST_TMPDIR/kill/docker"
+  PATH="$BATS_TEST_TMPDIR/kill:$PATH" run reconcile
+  [ "$status" -eq 137 ]
+}
+
+# age_dump: make the dump from before the upgrade an old one. The next run here
+# falls in the same second, and would give its own dump the same name.
+age_dump() {
+  aged=20000101T000000Z-before-$REL.sql
+  mv "$OKAT_ROOT/backups/$(state .migration_risk.dump)" "$OKAT_ROOT/backups/$aged"
+  touch -d 2000-01-01 "$OKAT_ROOT/backups/$aged"
+  jq --arg b "$aged" '.migration_risk.dump = $b' "$OKAT_ROOT/state.json" >"$BATS_TEST_TMPDIR/s"
+  cp "$BATS_TEST_TMPDIR/s" "$OKAT_ROOT/state.json"
+}
+
+@test "after broken, a failed upgrade holds, and going back is refused" {
+  deploy first
+  first=$REL
+  touch "$STUB_DIR/up_fails_$REL"
+  write_compose "" "" b
+  push b
+  touch "$STUB_DIR/up_fails_$REL"
+  reconcile
+  [ "$(st .state)" = broken ]
+  write_compose "$OK_NEWER" "" c
+  push c
+  touch "$STUB_DIR/up_fails_$REL"
+  reconcile
+  [ "$(st .state)" = failed ]
+  [ -e "$OKAT_ROOT/hold" ]
+  [ "$(state .migration_risk.images.rocky)" = "$OK_NEWER" ]
+  [ "$(st .previous.release)" = "$first" ]
+  rm "$OKAT_ROOT/hold"
+  write_compose "" "" d
+  push d
+  clear_calls
+  reconcile
+  [ -z "$(ups)" ]
+  [ "$(st .state)" = failed ]
+  case "$(st .warning)" in *adopt*) ;; *) false ;; esac
+}
+
+@test "after broken, a failed release with the same images stays broken, without a hold" {
+  deploy first
+  touch "$STUB_DIR/up_fails_$REL"
+  write_compose "" "" b
+  push b
+  touch "$STUB_DIR/up_fails_$REL"
+  reconcile
+  write_compose "" "" c
+  push c
+  touch "$STUB_DIR/up_fails_$REL"
+  reconcile
+  [ "$(st .state)" = broken ]
+  [ ! -e "$OKAT_ROOT/hold" ]
+  write_compose "" "" d
+  deploy d
+}
+
+@test "killed during an upgrade, then main goes back: held, the old release is neither reported nor started" {
+  deploy first
+  first=$REL
+  write_compose "$OK_NEWER" "" c
+  push c
+  newer=$REL
+  killed_after_up
+  dump=$(state .last_backup.file)
+  write_compose
+  push back
+  [ "$REL" = "$first" ]
+  clear_calls
+  reconcile
+  [ -z "$(ups)" ]
+  [ "$(st .state)" = failed ]
+  [ "$(st .running)" = null ]
+  [ "$(st .previous.release)" = "$first" ]
+  grep -q "$newer" "$OKAT_ROOT/hold"
+  grep -qx "dump: $dump" "$OKAT_ROOT/hold"
+  echo unhealthy >"$STUB_DIR/ps_health"
+  reconcile
+  [ "$(st .state)" = held ]
+  rm "$OKAT_ROOT/hold"
+  reconcile
+  [ "$(st .state)" = failed ]
+  [ -z "$(ups)" ]
+}
+
+@test "killed during an upgrade, then its dump fails: waits, then finishes, without a person" {
+  deploy first
+  first=$REL
+  write_compose "$OK_NEWER" "" c
+  push c
+  killed_after_up
+  age_dump
+  dump=$(state .migration_risk.dump)
+  touch "$STUB_DIR/dump_fails"
+  echo unhealthy >"$STUB_DIR/ps_health"
+  clear_calls
+  for _ in 1 2; do
+    reconcile
+    [ "$(st .state)" = waiting ]
+    [[ "$(st .warning)" == *"dump failed"*"$dump"* ]]
+    [ "$(st .last_attempt.release)" = "$first" ]
+    [ "$(state '.failed | length')" -eq 0 ]
+    [ ! -e "$OKAT_ROOT/hold" ]
+    [ -s "$OKAT_ROOT/backups/$dump" ]
+    [ -z "$(ups)" ]
+  done
+  rm "$STUB_DIR/dump_fails" "$STUB_DIR/ps_health"
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$REL" ]
+}
+
+@test "the same without the dump from before the upgrade: held, the old release does not start" {
+  deploy first
+  write_compose "$OK_NEWER" "" c
+  push c
+  killed_after_up
+  rm "$OKAT_ROOT"/backups/*.sql
+  touch "$STUB_DIR/dump_fails"
+  clear_calls
+  reconcile
+  [ "$(st .state)" = failed ]
+  echo unhealthy >"$STUB_DIR/ps_health"
+  reconcile
+  [ -e "$OKAT_ROOT/hold" ]
+  reconcile
+  [ "$(st .state)" = held ]
+  [ -z "$(ups)" ]
+}
+
+@test "killed during an upgrade: the next run finishes it, without a person" {
+  deploy first
+  write_compose "$OK_NEWER" "" c
+  push c
+  killed_after_up
+  # A registry that does not answer in between must not end in a hold.
+  touch "$STUB_DIR/pull_fails_$REL"
+  clear_calls
+  reconcile
+  [ "$(st .state)" = waiting ]
+  [ ! -e "$OKAT_ROOT/hold" ]
+  [ -z "$(ups)" ]
+  rm "$STUB_DIR/pull_fails_$REL"
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$REL" ]
+  [ "$(state .migration_risk)" = null ]
+}
+
+@test "killed during an upgrade that then fails: the hold file names the dump from before it" {
+  deploy first
+  write_compose "$OK_NEWER" "" c
+  push c
+  killed_after_up
+  age_dump
+  before=$(state .migration_risk.dump)
+  export OKAT_KEEP_SNAPSHOTS=1
+  touch "$STUB_DIR/up_fails_$REL"
+  reconcile
+  [ "$(state .last_backup.file)" != "$before" ]
+  grep -qx "dump: $before" "$OKAT_ROOT/hold"
+  [ -s "$OKAT_ROOT/backups/$before" ]
+}
+
+@test "an upgrade records its risk before up, and drops it in the write that records it running" {
+  deploy first
+  mkdir "$BATS_TEST_TMPDIR/bin"
+  cat >"$BATS_TEST_TMPDIR/bin/mv" <<EOF
+#!/bin/sh
+$(command -v mv) "\$@" || exit 1
+case "\$*" in *state.json) jq -r '"state \(.running.release) \(.migration_risk.release)"' "$OKAT_ROOT/state.json" >>"$STUB_DIR/calls.log" ;; esac
+EOF
+  chmod +x "$BATS_TEST_TMPDIR/bin/mv"
+  export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+  first=$REL
+  clear_calls
+  write_compose "$OK_NEWER" "" c
+  deploy c
+  [ "$(calls | grep -B1 '^docker compose .* up ' | head -n 1)" = "state $first $REL" ]
+  grep -qx "state $REL null" "$STUB_DIR/calls.log"
+  absent -x "state $REL $REL" "$STUB_DIR/calls.log"
+}
+
+@test "a change with the same images records no risk" {
+  fail_next
+  [ "$(state .migration_risk)" = null ]
+  [ "$(st .last_attempt.result)" = restored ]
+}
+
+# --- A downgrade is refused ---
+
+# refused <rocky ref> <postgres ref> [xtdb ref]: a release with these is refused.
+refused() {
+  running=$(st .running.release)
+  clear_calls
+  write_compose "$1" "$2" "refused $1 $2 ${3:-}" "${3:-}"
+  push refused
+  reconcile
+  [ "$(st .state)" = failed ]
+  [ "$(st .running.release)" = "$running" ]
+  [ "$(state '.failed | length')" -eq 0 ]
+  [ -z "$(ups)" ]
+  [ -z "$(dumps)" ]
+  absent -q ' pull ' "$STUB_DIR/calls.log"
+  [ ! -e "$OKAT_ROOT/hold" ]
+  [[ "$(st .warning)" == "release $REL would go back"*"adopt"*"Recovering after an image change"* ]]
+}
+
+@test "a lower OpenKAT version is refused, compared as numbers" {
+  write_compose "$(okv v1.9.0)"
+  deploy first
+  refused "$(okv v1.8.9)" ""
+  write_compose "$(okv v1.10.0)"
+  deploy second
+  refused "$(okv v1.9.0)" ""
+  refused "$(okv v1.9.11)" ""
+  refused "$(okv v0.20.30)" ""
+}
+
+# one_service_refused <service> <ref>: what runs is kept when this service alone
+# would go back.
+one_service_refused() {
+  running=$(st .running.release)
+  write_compose "" "" "older $1"
+  set_image "$1" "$2"
+  push "older $1"
+  clear_calls
+  reconcile
+  [ "$(st .state)" = failed ]
+  [ "$(st .running.release)" = "$running" ]
+  [ "$(state '.failed | length')" -eq 0 ]
+  [ -z "$(ups)" ]
+  [ -z "$(dumps)" ]
+  [[ "$(st .warning)" == "release $REL would go back"* ]]
+}
+
+@test "a lower version of katalogus alone is refused" {
+  deploy first
+  one_service_refused katalogus "$(okv v1.22.0 boefjes)"
+}
+
+@test "a lower version of any other single service is refused" {
+  deploy first
+  one_service_refused rocky "$(okv v1.22.0)"
+  one_service_refused rocky_worker "$(okv v1.22.0)"
+  one_service_refused octopoes_api "$(okv v1.22.0 octopoes)"
+  one_service_refused octopoes_api_worker "$(okv v1.22.0 octopoes)"
+  one_service_refused octopoes_api_scanprofiles "$(okv v1.22.0 octopoes)"
+  one_service_refused boefje "$(okv v1.22.0 boefjes)"
+  one_service_refused normalizer "$(okv v1.22.0 boefjes)"
+  one_service_refused bytes "$(okv v1.22.0 bytes)"
+  one_service_refused scheduler "$(okv v1.22.0 mula)"
+}
+
+@test "an added service with a lower version of an image that ran is refused" {
+  deploy first
+  running=$REL
+  add_service katalogus_two "$(okv v1.22.0 boefjes)"
+  push "one more"
+  clear_calls
+  reconcile
+  [ -z "$(ups)" ]
+  [ "$(st .running.release)" = "$running" ]
+  [[ "$(st .warning)" == "release $REL would go back"* ]]
+  # At the version that ran, or a higher one, it deploys.
+  write_compose "" "" "same version"
+  add_service katalogus_two "$(ok boefjes "$OK_REF2")"
+  deploy "same version"
+}
+
+@test "a service that ran a newer version than the others does not block them" {
+  set_image katalogus "$(okv v1.24.0 boefjes)"
+  deploy first
+  write_compose "$OK_REF2" "" second
+  set_image katalogus "$(okv v1.24.0 boefjes)"
+  deploy second
+}
+
+@test "a registry port is not read as a PostgreSQL major or a version" {
+  deploy first
+  refused "" "registry.example.invalid:5000/postgres@sha256:$D2"
+  refused "registry.example.invalid:5000/openkat-rocky@sha256:$D2" ""
+  # With a tag it is read as any other.
+  write_compose "" "registry.example.invalid:5000/postgres:15@sha256:$D2" port
+  deploy port
+  [ "$(st .running.images.postgres.digest)" = "registry.example.invalid:5000/postgres@sha256:$D2" ]
+}
+
+# --- A compose.yml this script cannot read is never deployed or adopted ---
+
+# four_spaces: compose.yml with every indentation doubled; valid YAML.
+four_spaces() {
+  local f="$WORK/deployment/openkat/compose.yml"
+  awk '{ match($0, /^ */); printf "%*s%s\n", RLENGTH, "", $0 }' "$f" >"$f.new"
+  mv "$f.new" "$f"
+}
+
+# unreadable: the pushed release is refused before anything happens.
+unreadable() {
+  clear_calls
+  reconcile
+  [ -z "$(ups)" ]
+  [ -z "$(dumps)" ]
+  absent -q -e ' pull ' -e ' stop ' "$STUB_DIR/calls.log"
+  [ "$(st .state)" = failed ]
+  [ "$(state '.failed | length')" -eq 0 ]
+  [ ! -e "$OKAT_ROOT/hold" ]
+  [[ "$(st .warning)" == "compose.yml of release $REL cannot be read by the reconciler: $1"* ]]
+}
+
+@test "a compose.yml with four-space indentation is refused, on a first start and later" {
+  four_spaces
+  push "four spaces"
+  unreadable "its services are not the ones compose reads"
+  [ "$(st .running)" = null ]
+  write_compose
+  deploy first
+  running=$REL
+  write_compose "$OK_REF2" "" second
+  four_spaces
+  push "four spaces again"
+  unreadable "its services are not the ones compose reads"
+  [ "$(st .running.release)" = "$running" ]
+}
+
+@test "a compose.yml with one service in flow style is refused" {
+  deploy first
+  awk -v ref="$(ok boefjes "$OK_REF2")" '
+    /^  katalogus:/ { print "  katalogus: {image: \"" ref "\"}"; skip = 1; next }
+    /^  [a-z]/ { skip = 0 }
+    !skip { print }' "$WORK/deployment/openkat/compose.yml" >"$BATS_TEST_TMPDIR/flow"
+  cp "$BATS_TEST_TMPDIR/flow" "$WORK/deployment/openkat/compose.yml"
+  push flow
+  unreadable "its services are not the ones compose reads"
+}
+
+@test "a compose.yml with a service without an image, or without one that owns data, is refused" {
+  deploy first
+  sed -i '/^  katalogus:/,/image:/ { /image:/d }' "$WORK/deployment/openkat/compose.yml"
+  push "no image"
+  unreadable "no image found for katalogus"
+  write_compose "" "" "no xtdb" "example.invalid/another-database:1@sha256:$D2"
+  push "no xtdb"
+  unreadable "no service with image xtdb-http-multinode"
+}
+
+@test "a compose.yml with an alias as the image of one service is refused" {
+  deploy first
+  running=$REL
+  write_compose "" "" alias
+  sed -i "s|^x-common:|x-kat: \&kat $(okv v1.22.0 boefjes)\n\nx-common:|" "$WORK/deployment/openkat/compose.yml"
+  set_image katalogus "*kat"
+  push alias
+  unreadable "the image of katalogus is not a literal reference"
+  [ "$(st .running.release)" = "$running" ]
+}
+
+@test "a compose.yml with a variable or a block scalar as an image is refused" {
+  deploy first
+  running=$REL
+  for v in '${KAT_IMAGE}' '${KAT_IMAGE:-docker.underdark.nl/librekat/openkat-boefjes:v1.22.0}' \
+    'docker.underdark.nl/librekat/openkat-boefjes:$TAG' '>-' "&kat $(ok boefjes)"; do
+    write_compose "" "" "image $v"
+    set_image katalogus "$v"
+    push "image $v"
+    unreadable "the image of katalogus is not a literal reference"
+    [ "$(st .running.release)" = "$running" ]
+  done
+}
+
+@test "a quoted image reference is read" {
+  deploy first
+  set_image katalogus "\"$(okv v1.22.0 boefjes)\""
+  push quoted
+  clear_calls
+  reconcile
+  [ -z "$(ups)" ]
+  [[ "$(st .warning)" == "release $REL would go back"* ]]
+}
+
+@test "adopt refuses a release whose services cannot be read" {
+  four_spaces
+  push "four spaces"
+  reconcile
+  by_hand "$REL"
+  run reconcile adopt "$REL"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"its services are not the ones compose reads"* ]]
+  [ "$(state .running)" = null ]
+}
+
+@test "while compose cannot read the target, the run waits and changes nothing" {
+  deploy first
+  running=$REL
+  write_compose "$OK_REF2" "" second
+  push second
+  touch "$STUB_DIR/config_fails"
+  clear_calls
+  reconcile
+  [ "$(st .state)" = waiting ]
+  [ -z "$(dumps)" ]
+  [ "$(st .running.release)" = "$running" ]
+  [ "$(state '.failed | length')" -eq 0 ]
+  absent -q -e --force-recreate "$STUB_DIR/calls.log"
+  rm "$STUB_DIR/config_fails"
+  deploy_again=$REL
+  reconcile
+  [ "$(st .running.release)" = "$deploy_again" ]
+}
+
+@test "a running release that cannot be judged is not recreated as a whole" {
+  deploy first
+  touch "$STUB_DIR/config_fails"
+  clear_calls
+  reconcile
+  [ "$(st .state)" = failed ]
+  [ "$(st .last_attempt.result)" = reapply-failed ]
+  absent -q -e --force-recreate "$STUB_DIR/calls.log"
+}
+
+@test "a lower XTDB version is refused" {
+  write_compose "" "" first "$(xtv v1.2.0)"
+  deploy first
+  refused "" "" "$(xtv v1.1.9)"
+  refused "" "" "$(xtv v0.9.0)"
+}
+
+@test "an unreadable OpenKAT tag is refused" {
+  deploy first
+  for v in latest v1.23.0-rc1 v1.x 1.23.0.; do refused "$(okv "$v")" ""; done
+  refused "docker.underdark.nl/librekat/openkat-rocky@sha256:$D2" ""
+  refused "" "" "$(xtv latest)"
+  refused "" "postgres:latest@sha256:$D2"
+}
+
+@test "a revert of an upgrade that ran is refused, and what runs is kept" {
+  deploy first
+  write_compose "$OK_NEWER"
+  deploy second
+  refused "$OK_REF" ""
+  reconcile
+  [ "$(st .state)" = failed ]
+  [[ "$(st .warning)" == *"would go back"* ]]
+  [ -z "$(ups)" ]
+}
+
+@test "a lower PostgreSQL major is refused" {
+  write_compose "" "$PG_MAJOR"
+  deploy first
+  refused "" "$PG_REF"
+}
+
+@test "the same version with another digest deploys, and so does an upgrade" {
+  deploy first
+  write_compose "$OK_REF2" "$PG_MINOR" second "$XT_REF2"
+  deploy second
+  write_compose "$OK_NEWER" "$PG_MINOR" third "$(xtv v1.2.0)"
+  deploy third
+  write_compose "$(okv v1.24.0)" "$PG_MAJOR" fourth "$(xtv v1.2.0)"
+  deploy fourth
+}
+
+@test "after broken, what ran last still decides what is a downgrade" {
+  write_compose "$OK_NEWER"
+  deploy first
+  touch "$STUB_DIR/up_fails_$REL"
+  write_compose "$OK_NEWER" "" b
+  push b
+  touch "$STUB_DIR/up_fails_$REL"
+  reconcile
+  [ "$(st .state)" = broken ]
+  write_compose "$OK_REF"
+  push c
+  clear_calls
+  reconcile
+  [ -z "$(ups)" ]
+  [[ "$(st .warning)" == *"would go back"* ]]
+}
+
+# --- adopt checks the images; hung services are replaced; waiting keeps healing ---
+
+@test "adopt refuses a service with another image than the release pins" {
+  fail_next "$OK_NEWER"
+  second=$REL
+  by_hand "$second"
+  run reconcile adopt "$FIRST"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"does not run the image release $FIRST pins"* ]]
+  [ "$(st .running)" = null ]
+  [ "$(state .migration_risk.release)" = "$second" ]
+  by_hand "$FIRST"
+  echo "postgres@${PG_MINOR#*@}" >"$STUB_DIR/image_digest_postgres"
+  run reconcile adopt "$FIRST"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"postgres does not run"* ]]
+  # An image can have several digests in one repository.
+  echo "postgres@${PG_REF#*@}" >>"$STUB_DIR/image_digest_postgres"
+  run reconcile adopt "$FIRST"
+  [ "$status" -eq 0 ]
+  [ "$(st .running.release)" = "$FIRST" ]
+}
+
+@test "adopt refuses a service without a container" {
+  fail_next "$OK_REF2"
+  by_hand "$FIRST"
+  touch "$STUB_DIR/ps_missing_normalizer"
+  run reconcile adopt "$FIRST"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"normalizer (no container)"* ]]
+  [ "$(st .running)" = null ]
+}
+
+@test "a running service that a plain re-apply does not heal is recreated, alone" {
+  deploy first
+  echo unhealthy >"$STUB_DIR/ps_health_rocky"
+  touch "$STUB_DIR/recreate_heals"
+  clear_calls
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(ups | wc -l)" -eq 2 ]
+  absent -e --force-recreate <<<"$(ups | head -n 1)"
+  [[ "$(ups | tail -n 1)" == *"releases/$REL/compose.yml"*" up "*" --force-recreate --no-deps rocky" ]]
+  [ -z "$(dumps)" ]
+  [[ "$(st .warning)" == *"re-applied it and recreated it" ]]
+}
+
+@test "a plain re-apply that heals recreates nothing" {
+  deploy first
+  echo unhealthy >"$STUB_DIR/ps_health"
+  touch "$STUB_DIR/up_heals"
+  clear_calls
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(ups | wc -l)" -eq 1 ]
+  absent -q -e --force-recreate "$STUB_DIR/calls.log"
+}
+
+@test "while a pull fails, an unhealthy running release is re-applied" {
+  deploy first
+  first=$REL
+  write_compose "$OK_NEWER" "" second
+  push second
+  touch "$STUB_DIR/pull_fails_$REL" "$STUB_DIR/up_heals"
+  echo unhealthy >"$STUB_DIR/ps_health"
+  clear_calls
+  reconcile
+  [ "$(st .state)" = waiting ]
+  [ "$(ups | wc -l)" -eq 1 ]
+  ups | grep -q "releases/$first/compose.yml"
+  [[ "$(st .warning)" == "pull of"*"re-applied it"* ]]
+}
+
+@test "while a downgrade is refused, an unhealthy running release is re-applied" {
+  write_compose "$OK_NEWER"
+  deploy first
+  first=$REL
+  write_compose "$OK_REF"
+  push second
+  touch "$STUB_DIR/up_heals"
+  echo unhealthy >"$STUB_DIR/ps_health"
+  clear_calls
+  reconcile
+  [ "$(st .state)" = failed ]
+  [ "$(ups | wc -l)" -eq 1 ]
+  ups | grep -q "releases/$first/compose.yml"
+  [ "$(st .running.release)" = "$first" ]
+}
