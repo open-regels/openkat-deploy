@@ -1,0 +1,370 @@
+# OpenKAT v1.23.0 on the IOU VM. This file is the release: the reconciler deploys what is here.
+#
+# Derived from OpenKAT's docker-compose.release-example.yml at v1.23.0, with the endpoints and
+# settings of its .env-prod written out. An upgrade changes the image tags and digests here,
+# together with whatever that release changed upstream.
+#
+# Checked in the pinned openkat-rocky v1.23.0 image:
+#   - `from rocky.version import __version__` prints 1.23.0
+#   - the seed file is OOI_database_seed.json in the working directory, /app/rocky
+#
+# Secrets are in /opt/openkat/.env on the VM (names in .env.example). Run compose with
+# `--env-file /opt/openkat/.env`; a missing value stops it.
+#
+# Needs Docker Compose 2.24.0 or later (env_file `required:`) and Docker Engine 25 or later
+# (health check `start_interval`).
+
+name: openkat
+
+x-common: &common
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+
+x-secrets: &secrets
+  <<: *common
+  env_file:
+    - path: /opt/openkat/.env
+      required: false
+
+# What the OpenKAT services share, as upstream shares its env files.
+x-openkat-env: &openkat-env
+  DEBUG: "False"
+  OCTOPOES_API: http://octopoes_api:80
+  SCHEDULER_API: http://scheduler:8000
+  KATALOGUS_API: http://katalogus:8000
+  BYTES_API: http://bytes:8000
+  BOEFJES_API: http://boefje:8000
+  XTDB_URI: http://crux:3000
+  ROCKY_DB: rocky
+  ROCKY_DB_USER: rocky_app
+  ROCKY_DB_HOST: postgres
+  ROCKY_DB_PORT: "5432"
+  KATALOGUS_DB: katalogus
+  KATALOGUS_DB_USER: katalogus_app
+  BYTES_DB: bytes
+  BYTES_DB_USER: bytes_app
+  SCHEDULER_DB: scheduler
+  SCHEDULER_DB_USER: scheduler_app
+  QUEUE_URI: ${QUEUE_URI:?QUEUE_URI missing from /opt/openkat/.env}
+  BYTES_USERNAME: ${BYTES_USERNAME:?BYTES_USERNAME missing from /opt/openkat/.env}
+  BYTES_PASSWORD: ${BYTES_PASSWORD:?BYTES_PASSWORD missing from /opt/openkat/.env}
+  SECRET_KEY: ${SECRET_KEY:?SECRET_KEY missing from /opt/openkat/.env}
+  ROCKY_DB_PASSWORD: ${ROCKY_DB_PASSWORD:?ROCKY_DB_PASSWORD missing from /opt/openkat/.env}
+  KATALOGUS_DB_PASSWORD: ${KATALOGUS_DB_PASSWORD:?KATALOGUS_DB_PASSWORD missing from /opt/openkat/.env}
+  KATALOGUS_DB_URI: ${KATALOGUS_DB_URI:?KATALOGUS_DB_URI missing from /opt/openkat/.env}
+  BYTES_SECRET: ${BYTES_SECRET:?BYTES_SECRET missing from /opt/openkat/.env}
+  BYTES_DB_PASSWORD: ${BYTES_DB_PASSWORD:?BYTES_DB_PASSWORD missing from /opt/openkat/.env}
+  BYTES_DB_URI: ${BYTES_DB_URI:?BYTES_DB_URI missing from /opt/openkat/.env}
+  SCHEDULER_DB_PASSWORD: ${SCHEDULER_DB_PASSWORD:?SCHEDULER_DB_PASSWORD missing from /opt/openkat/.env}
+  SCHEDULER_DB_URI: ${SCHEDULER_DB_URI:?SCHEDULER_DB_URI missing from /opt/openkat/.env}
+
+services:
+  rabbitmq:
+    <<: *secrets
+    image: rabbitmq:3.12-management@sha256:c601bbed8c3138c74d13439d1db867c106ec76029c3c9e458c11e18c3de25b2e
+    mem_limit: 512m
+    memswap_limit: 512m
+    environment:
+      RABBITMQ_DEFAULT_VHOST: kat
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:?RABBITMQ_DEFAULT_USER missing from /opt/openkat/.env}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS missing from /opt/openkat/.env}
+    healthcheck:
+      test: ["CMD", "rabbitmqctl", "status"]
+      interval: 10s
+      timeout: 30s
+      retries: 10
+      start_period: 2m
+      start_interval: 5s
+
+  postgres:
+    <<: *secrets
+    image: postgres:15@sha256:dc4093953f104054d485ef4829eb20b7e72d7aec8851de75408333d4002f9dcd
+    mem_limit: 1g
+    memswap_limit: 1g
+    shm_size: 256MB
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD missing from /opt/openkat/.env}
+      APPS: ROCKY BYTES KATALOGUS SCHEDULER
+      ROCKY_DB: rocky
+      ROCKY_DB_USER: rocky_app
+      BYTES_DB: bytes
+      BYTES_DB_USER: bytes_app
+      KATALOGUS_DB: katalogus
+      KATALOGUS_DB_USER: katalogus_app
+      SCHEDULER_DB: scheduler
+      SCHEDULER_DB_USER: scheduler_app
+      ROCKY_DB_PASSWORD: ${ROCKY_DB_PASSWORD:?ROCKY_DB_PASSWORD missing from /opt/openkat/.env}
+      BYTES_DB_PASSWORD: ${BYTES_DB_PASSWORD:?BYTES_DB_PASSWORD missing from /opt/openkat/.env}
+      KATALOGUS_DB_PASSWORD: ${KATALOGUS_DB_PASSWORD:?KATALOGUS_DB_PASSWORD missing from /opt/openkat/.env}
+      SCHEDULER_DB_PASSWORD: ${SCHEDULER_DB_PASSWORD:?SCHEDULER_DB_PASSWORD missing from /opt/openkat/.env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    configs:
+      - source: init-user-db
+        target: /docker-entrypoint-initdb.d/init-user-db.sh
+        mode: 0555
+    healthcheck:
+      # Over TCP: the temporary server of the first initialisation listens on the socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 2m
+      start_interval: 5s
+
+  crux:
+    <<: *common
+    image: docker.underdark.nl/librekat/xtdb-http-multinode:v1.1.2@sha256:a4d0e9c8e5f33832dc05e6dffc0b3c46df66be7f19d532dc304ec2cd4cb9683b
+    mem_limit: 3g
+    memswap_limit: 3g
+    volumes:
+      - xtdb-data:/var/lib/xtdb
+
+  octopoes_api:
+    <<: *secrets
+    image: docker.underdark.nl/librekat/openkat-octopoes:v1.23.0@sha256:c0c99bfd0761c5048b3c9ec4918ceaa38901ee30bf0f44ad3175cf50cefe870a
+    mem_limit: 768m
+    memswap_limit: 768m
+    command: web
+    environment: *openkat-env
+    depends_on:
+      crux: {condition: service_started}
+      rabbitmq: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:80/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 2m
+      start_interval: 5s
+
+  octopoes_api_worker:
+    <<: *secrets
+    image: docker.underdark.nl/librekat/openkat-octopoes:v1.23.0@sha256:c0c99bfd0761c5048b3c9ec4918ceaa38901ee30bf0f44ad3175cf50cefe870a
+    mem_limit: 768m
+    memswap_limit: 768m
+    command: worker-beat
+    environment: *openkat-env
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    depends_on:
+      crux: {condition: service_started}
+      rabbitmq: {condition: service_healthy}
+
+  octopoes_api_scanprofiles:
+    <<: *secrets
+    image: docker.underdark.nl/librekat/openkat-octopoes:v1.23.0@sha256:c0c99bfd0761c5048b3c9ec4918ceaa38901ee30bf0f44ad3175cf50cefe870a
+    mem_limit: 768m
+    memswap_limit: 768m
+    command: scanprofiles
+    environment: *openkat-env
+    depends_on:
+      octopoes_api: {condition: service_started}
+      crux: {condition: service_started}
+
+  boefje:
+    <<: *secrets
+    image: docker.underdark.nl/librekat/openkat-boefjes:v1.23.0@sha256:85f846184ff139a4aeaea1dfd7ab39f91a0bc5219cec7c5383bc2a45dbc9f78a
+    mem_limit: 768m
+    memswap_limit: 768m
+    # The boefje runner starts the scanner containers itself, through the Docker socket.
+    command: boefje
+    environment:
+      <<: *openkat-env
+      BOEFJES_DOCKER_NETWORK: "openkat_boefjes"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - default
+      - boefjes
+    depends_on:
+      rabbitmq: {condition: service_healthy}
+      bytes: {condition: service_started}
+
+  normalizer:
+    <<: *secrets
+    image: docker.underdark.nl/librekat/openkat-boefjes:v1.23.0@sha256:85f846184ff139a4aeaea1dfd7ab39f91a0bc5219cec7c5383bc2a45dbc9f78a
+    mem_limit: 768m
+    memswap_limit: 768m
+    command: normalizer
+    environment: *openkat-env
+    depends_on:
+      rabbitmq: {condition: service_healthy}
+      bytes: {condition: service_started}
+
+  rocky:
+    <<: *secrets
+    image: docker.underdark.nl/librekat/openkat-rocky:v1.23.0@sha256:d424e0d43e32f49d65af85f960a5acc6304596d3e6913e866802ad71cff227a3
+    mem_limit: 1g
+    memswap_limit: 1g
+    command: web
+    environment:
+      <<: *openkat-env
+      DATABASE_MIGRATION: "true"
+      TWOFACTOR_ENABLED: "True"
+      DJANGO_ALLOWED_HOSTS: "openkat.open-regels.nl"
+      DJANGO_CSRF_TRUSTED_ORIGINS: "https://openkat.open-regels.nl"
+    ports:
+      # For the reconciler's check; the site is served by Caddy.
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      rocky_worker: {condition: service_started}
+      octopoes_api_worker: {condition: service_started}
+      octopoes_api: {condition: service_started}
+      postgres: {condition: service_healthy}
+      boefje: {condition: service_started}
+      normalizer: {condition: service_started}
+      katalogus: {condition: service_started}
+      scheduler: {condition: service_started}
+    healthcheck:
+      # The login page must answer 200 for the public host name. The long start period
+      # covers the database migrations.
+      test:
+        - CMD-SHELL
+        - >-
+          test "$$(curl -fsS -o /dev/null -w '%{http_code}' -H 'Host: openkat.open-regels.nl'
+          http://localhost:8000/en/login/)" = 200
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 5m
+      start_interval: 5s
+
+  rocky_worker:
+    <<: *secrets
+    image: docker.underdark.nl/librekat/openkat-rocky:v1.23.0@sha256:d424e0d43e32f49d65af85f960a5acc6304596d3e6913e866802ad71cff227a3
+    mem_limit: 768m
+    memswap_limit: 768m
+    command: worker
+    environment:
+      <<: *openkat-env
+      TWOFACTOR_ENABLED: "True"
+      DJANGO_ALLOWED_HOSTS: "openkat.open-regels.nl"
+      DJANGO_CSRF_TRUSTED_ORIGINS: "https://openkat.open-regels.nl"
+    depends_on:
+      octopoes_api_worker: {condition: service_started}
+      octopoes_api: {condition: service_started}
+      postgres: {condition: service_healthy}
+      boefje: {condition: service_started}
+      normalizer: {condition: service_started}
+      katalogus: {condition: service_started}
+      scheduler: {condition: service_started}
+
+  bytes:
+    <<: *secrets
+    image: docker.underdark.nl/librekat/openkat-bytes:v1.23.0@sha256:31bc24aea6120e1d3fbeeb9b133101cc50d88b46e618e00dd0526fbf25a6e0b1
+    mem_limit: 768m
+    memswap_limit: 768m
+    environment:
+      <<: *openkat-env
+      DATABASE_MIGRATION: "true"
+      BYTES_DATA_DIR: "/data"
+    volumes:
+      - bytes-data:/data
+    depends_on:
+      postgres: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 2m
+      start_interval: 5s
+
+  katalogus:
+    <<: *secrets
+    image: docker.underdark.nl/librekat/openkat-boefjes:v1.23.0@sha256:85f846184ff139a4aeaea1dfd7ab39f91a0bc5219cec7c5383bc2a45dbc9f78a
+    mem_limit: 768m
+    memswap_limit: 768m
+    command: katalogus
+    environment:
+      <<: *openkat-env
+      DATABASE_MIGRATION: "true"
+    depends_on:
+      postgres: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 2m
+      start_interval: 5s
+
+  scheduler:
+    <<: *secrets
+    image: docker.underdark.nl/librekat/openkat-mula:v1.23.0@sha256:9df22d680b5c016a4fd1dd83ceba9a181b90ff51422d5e911e2603eea313c7eb
+    mem_limit: 768m
+    memswap_limit: 768m
+    environment:
+      <<: *openkat-env
+      DATABASE_MIGRATION: "true"
+    depends_on:
+      postgres: {condition: service_healthy}
+      boefje: {condition: service_started}
+      normalizer: {condition: service_started}
+      octopoes_api: {condition: service_started}
+      katalogus: {condition: service_started}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 2m
+      start_interval: 5s
+
+  caddy:
+    <<: *common
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    mem_limit: 128m
+    memswap_limit: 128m
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./static:/srv/static:ro
+      - /opt/openkat/www:/srv/status:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      rocky: {condition: service_healthy}
+
+networks:
+  default:
+  boefjes:
+    # The name the boefje runner is given for the containers it starts.
+    name: openkat_boefjes
+
+volumes:
+  postgres-data:
+  xtdb-data:
+  bytes-data:
+  caddy_data:
+  caddy_config:
+
+configs:
+  # OpenKAT's init-user-db.sh, inline so that it is part of the release. Postgres runs it
+  # once, on an empty data volume. `$$` is compose's escape for `$`.
+  init-user-db:
+    content: |
+      #!/bin/bash
+      set -e
+
+      for APP in $${APPS}; do
+          echo "Creating role and database for $${APP}"
+          APP_DB="$${APP}_DB"
+          APP_DB_USER="$${APP}_DB_USER"
+          APP_DB_PASSWORD="$${APP}_DB_PASSWORD"
+          psql -v ON_ERROR_STOP=1 --username "$$POSTGRES_USER" <<EOSQL
+      CREATE ROLE $${!APP_DB_USER} WITH ENCRYPTED PASSWORD '$${!APP_DB_PASSWORD}' NOCREATEDB LOGIN;
+      CREATE DATABASE $${!APP_DB};
+      ALTER DATABASE $${!APP_DB} OWNER TO $${!APP_DB_USER};
+      EOSQL
+      done
