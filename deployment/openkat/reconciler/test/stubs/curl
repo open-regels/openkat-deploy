@@ -1,12 +1,79 @@
 #!/bin/sh
-# Test stub for `curl`, used by reconcile.bats. reconcile.sh makes no request
-# yet; this answers any with the HTTP status in $STUB_DIR/http_status (default
-# 200) once something was brought up. With nothing up the connection is
-# refused: curl then writes 000 and exits 7.
+# Test stub for `curl`, used by reconcile.bats: Rocky on 127.0.0.1:8000, as the
+# pinned v1.23.0 image answers a request without a session. Driven by the files
+# in $STUB_DIR that the top of reconcile.bats lists.
 printf 'curl %s\n' "$*" >>"$STUB_DIR/calls.log"
 
-if [ ! -f "$STUB_DIR/last_up" ]; then
-  printf '000'
+out=/dev/null
+host=""
+prev=""
+for a in "$@"; do
+  case $prev in
+  -o) out=$a ;;
+  -H) host=$a ;;
+  esac
+  prev=$a
+done
+url=$a
+origin=$(printf '%s\n' "$url" | sed 's|^\([a-z]*://[^/]*\).*|\1|')
+path=${url#"$origin"}
+case $path in
+/en/login/) probe=login ;;
+/en/crisis-room/) probe=crisis ;;
+/api/*) probe=api ;;
+*) probe=other ;;
+esac
+
+# answer <status> [body] [redirect]: what -w '%{http_code} %{redirect_url}' prints.
+# With cut_<probe> the connection breaks: that file is the body, and curl prints
+# the status all the same but exits 18.
+answer() {
+  if [ -e "$STUB_DIR/cut_$probe" ]; then
+    cat "$STUB_DIR/cut_$probe" >"$out"
+    printf '%s %s' "$1" "${3:-}"
+    exit 18
+  fi
+  printf '%s %s' "$1" "${3:-}"
+  # disk_full: no body can be written, but to /dev/null; curl exits 23.
+  if [ -e "$STUB_DIR/disk_full" ] && [ "$out" != /dev/null ]; then exit 23; fi
+  printf '%s\n' "${2:-}" >"$out"
+  exit 0
+}
+# Refused: curl writes 000, no file, and exits 7.
+refuse() {
+  printf '000 '
   exit 7
-fi
-printf '%s' "$(cat "$STUB_DIR/http_status" 2>/dev/null || echo 200)"
+}
+
+[ -f "$STUB_DIR/last_up" ] || refuse
+[ ! -e "$STUB_DIR/stopped_rocky" ] || refuse
+[ "$(cat "$STUB_DIR/ps_state_rocky" 2>/dev/null || echo running)" = running ] || refuse
+for f in rocky_refused "refused_$probe"; do
+  n=$(cat "$STUB_DIR/$f" 2>/dev/null || echo 0)
+  if [ "$n" -gt 0 ]; then
+    echo $((n - 1)) >"$STUB_DIR/$f"
+    refuse
+  fi
+done
+
+[ "$host" = "Host: openkat.open-regels.nl" ] || answer 400 "<h1>Bad Request (400)</h1>"
+rel=$(cat "$STUB_DIR/last_up")
+case $path in
+/en/login/)
+  form='<input type="text" name="auth-username" autofocus required id="id_auth-username">'
+  [ ! -e "$STUB_DIR/login_form" ] || form=$(cat "$STUB_DIR/login_form")
+  answer "$(cat "$STUB_DIR/login_status_$rel" 2>/dev/null || cat "$STUB_DIR/login_status" 2>/dev/null || echo 200)" "<title>OpenKAT</title>$form"
+  ;;
+/en/crisis-room/)
+  s=$(cat "$STUB_DIR/crisis_status_$rel" 2>/dev/null || cat "$STUB_DIR/crisis_status" 2>/dev/null || echo 302)
+  [ "$s" != 302 ] || answer 302 "" "$origin$(cat "$STUB_DIR/crisis_redirect" 2>/dev/null || echo /en/login/)?next=$path"
+  answer "$s" "<title>OpenKAT - crisis_room</title>"
+  ;;
+/en/) answer 200 "<title>OpenKAT - landing_page</title>" ;; # public
+/api/*)
+  answer "$(cat "$STUB_DIR/api_status" 2>/dev/null || echo 404)" \
+    "$(cat "$STUB_DIR/debug_page" 2>/dev/null || echo '<h1>Error code 404</h1>')"
+  ;;
+# Any other path, also one that does not exist, and also with DEBUG on.
+*) answer 302 "" "$origin/en/login/?next=$path" ;;
+esac

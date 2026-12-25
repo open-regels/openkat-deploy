@@ -13,18 +13,17 @@
 #   reconcile.sh retry <release>     take <release> off the failed list, so the
 #                                    next run tries it again
 #   reconcile.sh adopt <release>     record that <release>, brought up by hand,
-#                                    runs: checks first that it is healthy and
-#                                    runs the images the release pins
+#                                    runs: verifies it first (below)
 # Env (defaults):
 #   OKAT_ROOT                  /opt/openkat
 #   OKAT_REPO_URL              https://github.com/open-regels/openkat-deploy.git
 #   OKAT_BRANCH                main
 #   OKAT_STATUS_FILE           /opt/openkat/www/deploy-status.json
 #   OKAT_BASE_URL              http://127.0.0.1:8000  Rocky on the host, for checks
-#                                    of its pages (none are made yet)
+#                                    of its pages
 #   OKAT_HEALTH_TIMEOUT        600  seconds `compose up --wait` may take
-#   OKAT_VERIFY_TRIES          20   requests to Rocky, 3 seconds apart, while it
-#                                    gives no answer (none are made yet)
+#   OKAT_VERIFY_TRIES          20   times to look at Rocky, 3 seconds apart, while
+#                                    one of its pages gives no answer
 #   OKAT_KEEP_SNAPSHOTS        5
 #   OKAT_INSTALLED_RECONCILER  /usr/local/lib/openkat/reconcile.sh
 #   OKAT_LOCK_WAIT             300  seconds retry and adopt wait for a busy run
@@ -43,8 +42,9 @@
 # (compose.yml, Caddyfile, static/), current -> releases/<id>, backups/, hold,
 # state.json, reconcile.lock.
 #
-# While $OKAT_ROOT/hold exists a run only fetches and writes the status: state
-# "held", the file's first line as the reason.
+# While $OKAT_ROOT/hold exists a run only fetches, checks that the site is not
+# open (below) and writes the status: state "held", the file's first line as the
+# reason.
 #
 # The status is served behind the IP restriction of the site. It carries only
 # text this script writes; the output of the commands it runs goes to stderr
@@ -52,7 +52,44 @@
 # by [redacted].
 #
 # A release is verified when every service of its compose.yml has a container,
-# every service with a health check is healthy, and every other one is running.
+# every service with a health check is healthy, every other one is running, every
+# one runs the image it pins, Rocky answers as a closed site does (below), and
+# Rocky reports the version of its pinned tag.
+#
+# Rocky is asked three things, without a session and with the site's host name:
+#   /en/login/                200, with the field of the login form
+#   /en/crisis-room/          a redirect to the login page
+#   /api/v1/__okat_probe__/   404, a path that does not exist, and not with
+#                             Django's debug page
+# The site is open, and must not stay reachable, when the login page has no form,
+# the crisis room answers 200, or the debug page is shown (DEBUG is on). Only that
+# counts as open: no answer, or another status, is an ordinary failure. A login
+# page that is cut off or cannot be written to disk is no answer; for the crisis
+# room the 200 alone is enough. /en/ says nothing, it is a public page; and
+# outside /api/ Rocky sends a missing path to the login page, also with DEBUG on.
+#
+# On a full disk a run can still see a crisis room that answers 200, and stop the
+# site. It cannot see a login page without its form or the debug page, which it
+# has to write down first. A run that cannot even make its work directory checks
+# nothing.
+#
+# So every run that did not end with a site it verified, also a held one, asks
+# once more, and stops an open one: every service but PostgreSQL, Caddy included.
+# It writes the hold file, unless there is one, or the next run would start the
+# site again; the state is "held", or stays "broken". If the stop fails the state
+# is "broken" ("held" stays "held") and the next run tries the stop again. retry
+# and adopt never stop anything. A failed deploy whose restore is verified leaves
+# nothing open, so nothing is stopped then.
+#
+# After a stop that failed, the warning of every run says that the site may still
+# be open (site_open in state.json, the release), until it is seen closed, a stop
+# works, or Rocky's container has exited. Only the warning says so: last_attempt
+# and the hold file, which outlive the danger, say what happened.
+#
+# A deploy of other OpenKAT images than what ran last, and every deploy until a
+# release has run, loads OpenKAT's seed (the descriptions of object types) after
+# `up` and before verifying. Loading it again overwrites the same rows. When it
+# fails the deploy fails.
 #
 # This script reads compose.yml itself: two-space indentation, one key per line.
 # A release whose services it does not find exactly as `compose config
@@ -96,6 +133,7 @@
 # going back means restoring a dump and adopting. A refused release is not on
 # the failed list.
 #
+# A running release whose site is open is stopped without trying to repair it.
 # A running release that turns unhealthy is re-applied, and when that does not
 # help the services that are not healthy are recreated; it is never rolled back.
 # If that fails the state is "failed" with last_attempt.result "reapply-failed",
@@ -185,10 +223,22 @@ boefjes:boefje:openkat-boefjes bytes:bytes:openkat-bytes mula:scheduler:openkat-
 postgres:postgres:postgres xtdb:crux:xtdb-http-multinode"
 # jq: the image name in a reference, without registry, tag and digest; "" of "".
 def_name='def name: sub("@.*$"; "") | sub("^.*/"; "") | sub(":.*$"; "");'
+site_host=openkat.open-regels.nl # the only host name Rocky answers to
 warning=""
+stopped_text="the site was open and has been stopped"
+not_stopped_text="the site was open and stopping it failed"
+open_text="the site is open and stopping it failed: the site may still be open"
 tried=""       # the release brought up last in this run
 bad=""         # what the last verify found wrong, one service per line
 dump_failed=no # whether the dump before a deploy failed
+verified=no    # whether that release, or the running one, passed verify
+open_rel=""    # the release whose site was open, until it is seen closed
+open_why=""    # what showed that
+now_up=""      # the release whose `up` succeeded last in this run
+stale=no       # whether anything was brought up since $open_rel was seen open
+asked=no       # whether ask_site ran
+closed=""      # what stop_site did: $stopped_text or $not_stopped_text
+recorded=no    # whether last_attempt is about this run
 
 mkdir -p "$dir/releases" "$backups" "${status_file%/*}"
 chmod 0700 "$backups"
@@ -209,9 +259,18 @@ work=$(mktemp -d "$dir/.run.XXXXXX")
 # $work/msg the script's own messages, which may be published.
 : >"$work/out"
 : >"$work/msg"
-# leave: on every exit.
+# leave: on every exit. A run that breaks off (a full disk, the unit's time limit)
+# also checks whether the site is open, and stops one that is. On a full disk only
+# an open crisis room can be seen (top of this file).
 # shellcheck disable=SC2317,SC2329 # called by the trap
 leave() {
+  if [ "$cmd" = run ] && [ "$verified" = no ] && [ -z "$closed" ]; then
+    if [ "$stale" = yes ] || { [ -z "$open_rel" ] && [ "$asked" = no ]; }; then ask_site || true; fi
+    if [ -n "$open_rel" ]; then
+      stop_site || true
+      echo "$closed" >&2
+    fi
+  fi
   [ -s "$work/out" ] && cat "$work/out" >&2
   rm -rf "$work"
 }
@@ -288,9 +347,17 @@ write_status() {
   mv -f "$status_file.tmp" "$status_file"
 }
 
-# finish <state>: record the state, write the status, end the run.
+# finish <state>: stop an open site, record the state, write the status, end the
+# run.
 finish() {
-  jset --arg s "$1" '.state = $s'
+  state=$1
+  if [ "$verified" = yes ]; then
+    jset 'del(.site_open)'
+  elif [ "$cmd" = run ]; then
+    close_site
+  fi
+  if [ -n "$(jget .site_open)" ]; then warning="${warning:+$warning; }$open_text"; fi
+  jset --arg s "$state" '.state = $s | if $s == "broken" then . else del(.stop_failed) end'
   write_status
   exit 0
 }
@@ -359,16 +426,30 @@ running_digest() {
     grep "^$rp@sha256:" | head -n 1 || true
 }
 
-# runs_pinned <release> <service> <ref>: whether the service's container runs
-# the image <ref> pins. An image can have several digests in one repository;
-# any of them counts.
-runs_pinned() {
-  cid=$(container "$1" "$2")
-  [ -n "$cid" ] || return 1
-  iid=$(docker inspect --format '{{.Image}}' "$cid" 2>/dev/null) || return 1
-  rp=$(repository "$3")
-  docker image inspect --format '{{join .RepoDigests "\n"}}' "$iid" 2>/dev/null |
-    grep -qxF "$rp@${3##*@}"
+# unpinned <release>: the services of <release> with a container that runs another
+# image than compose.yml pins, or without a container; one per line. Every service
+# is checked: several share an image, and each can run another one. An image can
+# have several digests in one repository; any of them counts. Fails when docker
+# does not tell it for every container: it is asked once for all of them, and
+# answers a line for each, in the order asked.
+unpinned() {
+  compose "$1" ps -a -q >"$work/ids" 2>>"$work/out" && [ -s "$work/ids" ] || return 1
+  # Container and image ids, one argument each.
+  # shellcheck disable=SC2046
+  docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}} {{.Image}}' \
+    $(cat "$work/ids") >"$work/ran" 2>>"$work/out" || return 1
+  # shellcheck disable=SC2046
+  docker image inspect --format '{{join .RepoDigests " "}}' \
+    $(cut -d ' ' -f 2 "$work/ran") >"$work/digests" 2>>"$work/out" || return 1
+  n=$(wc -l <"$work/ids")
+  [ "$(wc -l <"$work/ran")" -eq "$n" ] && [ "$(wc -l <"$work/digests")" -eq "$n" ] || return 1
+  # "<service> <image id> <digest>...", a line for each container.
+  paste -d ' ' "$work/ran" "$work/digests" >"$work/runs" || return 1
+  pins "$dir/releases/$1/compose.yml" | while read -r sv ref; do
+    awk -v svc="$sv" -v want="$(repository "$ref")@${ref##*@}" '
+      $1 == svc { n++; for (i = 3; i <= NF; i++) if ($i == want) { ok++; break } }
+      END { exit !(n > 0 && ok == n) }' "$work/runs" || printf '%s\n' "$sv"
+  done
 }
 
 # data_refs <compose file>: {<service>: <image ref>} for every service whose
@@ -453,9 +534,77 @@ unhealthy() {
       end' "$work/ps" 2>>"$work/out"
 }
 
-# verify <release>: every service of <release> healthy, or running where it has
-# no health check. What is wrong goes in $bad.
+# page <path> [file]: ask Rocky for a page without a session. The HTTP status goes
+# in $code, where a redirect goes to in $redirect, the page in $work/page or
+# [file]. When curl fails that is no answer, 000, whatever status it printed: it
+# also prints 200 for a page that was cut off, or that it could not write (a full
+# disk). $status is the one it printed, for a page whose status says enough.
+page() {
+  : >"$work/page"
+  failed=no
+  status=$(curl -s -o "${2:-$work/page}" -w '%{http_code} %{redirect_url}' --max-time 10 \
+    -H "Host: $site_host" "$base_url$1" 2>>"$work/out") || failed=yes
+  redirect=${status#* }
+  status=${status%% *}
+  code=$status
+  [ "$failed" = no ] || code=000
+}
+
+# look: ask Rocky the three things a closed site answers in one way, once each.
+# $site becomes `open` on evidence of that alone, `closed` when all three are as
+# they should be, `silent` when all that is wrong is that a page gave no answer,
+# else `unknown`; $site_why says what was not.
+look() {
+  site=closed
+  site_why=""
+  page /en/login/
+  # The field is in the login form of openkat-rocky v1.23.0.
+  if [ "$code" != 200 ]; then
+    odd /en/login/ "expected 200"
+  elif ! grep -qF 'name="auth-username"' "$work/page"; then
+    opened "GET $base_url/en/login/ answered 200 without the login form"
+  fi
+  # A 200 is enough here, also when curl fails after it: the page is not read.
+  page /en/crisis-room/ /dev/null
+  case "$status $code $redirect" in
+  "200 "*) opened "GET $base_url/en/crisis-room/ answered 200 without a session" ;;
+  "302 302 "*/en/login/*) ;;
+  *) odd /en/crisis-room/ "expected a redirect to the login page" ;;
+  esac
+  # Under /api/: any other missing path redirects to the login page, DEBUG or not.
+  page /api/v1/__okat_probe__/
+  if grep -qF 'Using the URLconf' "$work/page"; then
+    opened "GET $base_url/api/v1/__okat_probe__/ answered with Django's debug page: DEBUG is on"
+  elif [ "$code" != 404 ]; then
+    odd /api/v1/__okat_probe__/ "expected 404"
+  fi
+}
+
+# opened <why>, odd <path> <expected>: what look found. Open counts over a wrong
+# answer, and that over no answer; of each kind the first.
+opened() {
+  [ "$site" = open ] || site_why=$1
+  site=open
+}
+odd() {
+  case $site-$code in
+  open-* | unknown-* | silent- | silent-000) ;;
+  *- | *-000)
+    site=silent
+    site_why="GET $base_url$1 gave no answer"
+    ;;
+  *)
+    site=unknown
+    site_why="GET $base_url$1 answered $code, $2"
+    ;;
+  esac
+}
+
+# verify <release>: see "A release is verified" at the top. What is wrong with
+# services goes in $bad. Only while a page gives no answer, and nothing else is
+# wrong, does it look again, $verify_tries times in all.
 verify() {
+  verified=no
   bad=""
   if ! readable "$1"; then
     say "compose.yml of release $1 cannot be read by the reconciler: $why"
@@ -470,6 +619,49 @@ verify() {
     say "not healthy or not running in release $1: $(printf '%s\n' "$bad" | awk 'NR > 1 { printf ", " } { printf "%s", $0 }')"
     return 1
   fi
+  f=$dir/releases/$1/compose.yml
+  if ! others=$(unpinned "$1"); then
+    say "which images the containers of release $1 run cannot be told (output in the journal)"
+    return 1
+  fi
+  if [ -n "$others" ]; then
+    for svc in $others; do say "$svc does not run the image release $1 pins"; done
+    bad=$(printf '%s\n' "$others" | sed 's/$/ (another image)/')
+    return 1
+  fi
+  try=1
+  while :; do
+    look
+    [ "$site" = silent ] && [ "$try" -lt "$verify_tries" ] || break
+    try=$((try + 1))
+    sleep 3
+  done
+  case $site in
+  closed) open_rel="" ;;
+  open)
+    say "$site_why"
+    saw_open "$1"
+    return 1
+    ;;
+  silent)
+    say "$site_why in $try tries"
+    bad="rocky (no answer)"
+    return 1
+    ;;
+  *)
+    say "$site_why"
+    bad="rocky (unexpected answer)"
+    return 1
+    ;;
+  esac
+  v=$(compose "$1" exec -T rocky python3 -c \
+    'from rocky.version import __version__; print(__version__)' 2>>"$work/out") || v=""
+  want=$(kat_version "$(image_ref "$f" rocky)")
+  if [ -z "$want" ] || [ "$v" != "$want" ]; then
+    say "Rocky reports version ${v:-none}, release $1 pins ${want:-one that cannot be read}"
+    return 1
+  fi
+  verified=yes
 }
 
 # export_release <commit> <release>: compose.yml, the Caddyfile and static/ of
@@ -523,6 +715,24 @@ safe_restore() {
   [ -f "$a" ] && [ -f "$b" ] || return 1
   da=$(data_refs "$a")
   [ -n "$da" ] && [ "$da" != "{}" ] && [ "$da" = "$(data_refs "$b")" ]
+}
+
+# load_seed <release>: OpenKAT's own fixture into Rocky's database, when
+# <release> pins other OpenKAT images than what ran last, or nothing ran yet.
+load_seed() {
+  l=$(last_ran)
+  if [ "$(jget .ever_ran)" = true ] && [ -n "$l" ] && [ -f "$dir/releases/$l/compose.yml" ] &&
+    [ "$(kat_refs "$1")" = "$(kat_refs "$l")" ]; then return 0; fi
+  if ! compose "$1" exec -T rocky python3 manage.py loaddata OOI_database_seed.json >>"$work/out" 2>&1; then
+    say "loading the seed of release $1 failed (output in the journal)"
+    return 1
+  fi
+}
+
+# kat_refs <release>: as data_refs, for the services with an OpenKAT image.
+kat_refs() {
+  data_refs "$dir/releases/$1/compose.yml" |
+    jq -c "$def_name"'with_entries(select(.value | name | startswith("openkat-")))'
 }
 
 # last_ran: the release that ran last; empty when there is none.
@@ -631,7 +841,8 @@ link_current() {
 }
 
 # attempt <release> <how>: bring it up and verify. <how> is `restart` (dump the
-# databases when images change, and note the migration risk first), `reapply`
+# databases when images change, and note the migration risk first; load the seed
+# before verifying when OpenKAT images change), `reapply`
 # (bring the same release up again: no dump, as nothing can migrate, and the
 # database may be what is down) or `recreate` (as reapply, but replace the
 # containers the last verify found wrong, which a plain `up` leaves alone while
@@ -648,6 +859,8 @@ attempt() {
   fi
   touched=yes
   tried=$1
+  how_up=$2
+  verified=no
   # --remove-orphans is limited to containers labelled with this project's name.
   if [ "$2" = recreate ]; then
     names=$(printf '%s\n' "$bad" | sed -n 's/^\([a-z0-9_-]*\) (.*/\1/p')
@@ -657,12 +870,15 @@ attempt() {
   else
     set -- --remove-orphans
   fi
+  [ -z "$open_rel" ] || stale=yes
   rc=0
   compose "$tried" up -d --wait --wait-timeout "$health_timeout" "$@" >>"$work/out" 2>&1 || rc=$?
   if [ "$rc" -ne 0 ]; then
     say "compose up of $tried failed (exit $rc); its output is in the journal (sudo journalctl -u openkat-reconcile)"
     return 1
   fi
+  now_up=$tried
+  if [ "$how_up" = restart ]; then load_seed "$tried" || return 1; fi
   verify "$tried"
 }
 
@@ -685,7 +901,109 @@ record_running() {
 record_failure() {
   jset --arg r "$1" --arg at "$(now)" --arg e "$(tail -n 20 "$work/msg")" '
     .failed = (((.failed // []) - [$r]) + [$r])[-50:]
-    | .last_attempt = {release: $r, result: "failed", at: $at, error: $e}'
+    | .last_attempt = {release: $r, result: "failed", at: $at, error: $e}
+    | del(.stop_failed)'
+  recorded=yes
+}
+
+# saw_open <release>: look just found the site open, with this release up.
+saw_open() {
+  open_rel=$1
+  open_why=$site_why
+  stale=no
+}
+
+# ask_site: look once, without retries. When the site is open, $open_rel names a
+# release to stop it with: what this run or an earlier one brought up, else any.
+# A closed site, or a Rocky that has exited or is gone, ends site_open. Anything
+# else proves nothing.
+# When this run saw the site open before, and brought something up since, only
+# what is up now counts: a closed site is no longer open, and without a clear
+# answer it still is only when no other release came up after it. An `up` that
+# failed does not count as one: the open release may still run.
+ask_site() {
+  asked=yes
+  look
+  was=$(jget .site_open)
+  # shellcheck disable=SC2012 # names are ours: release ids
+  for r in "$now_up" "$tried" "$was" "$(jget .running.release)" "$(jget .migration_risk.release)" \
+    "$(jget .previous.release)" "$(ls "$dir/releases" | head -n 1)" none; do
+    if [ -n "$r" ] && [ -f "$dir/releases/$r/compose.yml" ]; then break; fi
+  done
+  if [ "$site" = open ]; then
+    saw_open "$r"
+    return 0
+  fi
+  if [ "$site" = closed ] || [ "$open_rel" != "$now_up" ]; then open_rel=""; fi
+  stale=no
+  if [ -n "$was" ] && { [ "$site" = closed ] || rocky_gone "$r"; }; then
+    jset 'del(.site_open)'
+  fi
+}
+
+# rocky_gone <release>: whether Rocky's container has exited, or there is none.
+rocky_gone() {
+  compose "$1" ps -a --format json rocky >"$work/ps" 2>>"$work/out" &&
+    jq -e -s 'flatten | all(.[] | select(.Service == "rocky"); .State == "exited")' "$work/ps" >/dev/null 2>>"$work/out"
+}
+
+# stop_site: stop every service of the open release but PostgreSQL, and check that
+# the site is no longer open. The hold file comes first, so that nothing starts
+# the site again when this run is killed. What happened goes in $closed; the
+# warning says it was stopped, or finish says, for as long as site_open is there,
+# that it may be open.
+stop_site() {
+  closed=$not_stopped_text
+  if [ ! -e "$hold" ]; then
+    printf 'release %s: %s (%s)\n' "$open_rel" "$closed" "$open_why" >"$hold" ||
+      echo "the hold file could not be written" >&2
+  fi
+  names=$(services "$dir/releases/$open_rel/compose.yml" | grep -vx postgres) || names=""
+  # Service names are [a-z0-9_-]: split on purpose, one argument each. Without
+  # any, a file this script cannot read, compose stops all.
+  # shellcheck disable=SC2086
+  if compose "$open_rel" stop $names >>"$work/out" 2>&1; then
+    look
+    [ "$site" = open ] || closed=$stopped_text
+  fi
+  if [ "$closed" = "$stopped_text" ]; then
+    warning="${warning:+$warning; }$closed"
+    # Also when it was an earlier run that could not stop it.
+    if grep -qF "$not_stopped_text" "$hold"; then
+      sed "s/$not_stopped_text/$closed/" "$hold" >"$work/hold" && cat "$work/hold" >"$hold"
+    fi
+    jset 'del(.site_open)'
+  else
+    jset --arg r "$open_rel" '.site_open = $r'
+  fi
+}
+
+# close_site: look when this run did not see the site open, or brought something up
+# since; stop one that is open, and leave that in the state and last_attempt. Adjusts $state.
+close_site() {
+  if [ -z "$open_rel" ] || [ "$stale" = yes ]; then ask_site; fi
+  [ -n "$open_rel" ] || return 0
+  stop_site
+  if [ "$closed" = "$not_stopped_text" ]; then
+    # stop_failed: broken only because of the stop, not of a failed restore.
+    case $state in
+    held | broken) ;;
+    *)
+      state=broken
+      jset '.stop_failed = true'
+      ;;
+    esac
+  elif [ "$state" != broken ] || [ "$(jget .stop_failed)" = true ]; then
+    state=held
+  fi
+  if [ "$recorded" = yes ]; then
+    jset --arg c "$closed" '.last_attempt.error += "\n" + $c'
+  fi
+  # A stop that failed in an earlier run worked now: what that run wrote is over.
+  if [ "$closed" = "$stopped_text" ]; then
+    jset --arg o "$not_stopped_text" --arg c "$closed" '
+      if .last_attempt.error then .last_attempt.error |= (split($o) | join($c)) else . end'
+  fi
 }
 
 # same_risk <release>: whether <release> uses the images that may have changed
@@ -707,7 +1025,8 @@ hold_for_risk() {
 
 # keep_running: re-apply the running release when it is unhealthy, and recreate
 # the services that are not healthy when that does not help; never roll back. A
-# warning either way; fails when it is still not healthy. When a release with
+# warning either way; fails when it is still not healthy, and at once, without
+# repairs, when the site is open. When a release with
 # other images was started after it, it is not started again: hold.
 keep_running() {
   kr=$(jget .running.release)
@@ -720,12 +1039,23 @@ keep_running() {
     warning="${warning:+$warning; }$(tail -n 1 "$work/msg"): hold file written (dump ${b:-none}); see the runbook"
     return 1
   fi
+  # An open site first: the repairs below take long, and do not come before the
+  # stop, which finish does.
+  look
+  if [ "$site" = open ]; then
+    say "$site_why"
+    saw_open "$kr"
+    verified=no
+    warning="${warning:+$warning; }running release $kr is open: $site_why"
+    return 1
+  fi
   verify "$kr" && return 0
   how=re-applied
   if ! attempt "$kr" reapply; then
     how="re-applied it and recreated"
-    # Without a service known to be wrong, nothing is recreated.
-    if [ -z "$bad" ] || ! attempt "$kr" recreate; then
+    # Without a service known to be wrong, nothing is recreated; and recreating
+    # does not close an open site.
+    if [ -n "$open_rel" ] || [ -z "$bad" ] || ! attempt "$kr" recreate; then
       warning="${warning:+$warning; }running release $kr was unhealthy; re-applying it failed: $(tail -n 1 "$work/msg")"
       return 1
     fi
@@ -834,16 +1164,10 @@ if [ "$cmd" = adopt ]; then
     exit 2
   fi
   if ! verify "$arg"; then
-    echo "release $arg is not healthy, not adopted:" >&2
+    echo "release $arg is not verified, not adopted:" >&2
     cat "$work/msg" >&2
     exit 1
   fi
-  for svc in $(services "$dir/releases/$arg/compose.yml"); do
-    if ! runs_pinned "$arg" "$svc" "$(image_ref "$dir/releases/$arg/compose.yml" "$svc")"; then
-      echo "$svc does not run the image release $arg pins, not adopted" >&2
-      exit 1
-    fi
-  done
   jset --arg r "$arg" --arg at "$(now)" --argjson im "$(images "$arg")" '
     (if .running.release == $r then .running.commit
      elif .previous.release == $r then .previous.commit
@@ -894,6 +1218,7 @@ if [ "$target" = "$(jget .running.release)" ]; then
   keep_running && finish running
   jset --arg r "$target" --arg at "$(now)" --arg e "$(tail -n 20 "$work/msg")" '
     .last_attempt = {release: $r, result: "reapply-failed", at: $at, error: $e}'
+  recorded=yes
   finish failed
 fi
 

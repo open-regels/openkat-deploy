@@ -10,14 +10,17 @@
 #                            ps_health, ps_health_* and ps_state_*
 #   up_prints_secret         `docker compose ... up` fails, printing the file's
 #                            content as Compose prints a broken .env line
-#   stop_fails               `docker compose ... stop` fails; otherwise nothing
-#                            is up after it
+#   stop_fails               `docker compose ... stop` fails; otherwise the
+#                            services it names have exited until the next `up`
+#   stop_misses              `docker compose ... stop` succeeds, but everything
+#                            still runs
 #   pull_fails_<release>     `docker compose ... pull` for <release> fails
 #   ps_health                the health `docker compose ps` reports for every
 #                            service with a health check (default: healthy once
 #                            something was brought up, else nothing)
 #   ps_health_<service>      the same, for one service
 #   ps_state_<service>       the state it reports for a service (default running)
+#   ps_state_<service>_<release>  the same, while <release> is the one brought up
 #   ps_missing_<service>     the service has no container
 #   dump_fails, dump_empty   `docker compose ... exec ... pg_dumpall` fails, or
 #                            writes nothing; it also fails when the service has
@@ -26,8 +29,30 @@
 #   image_digest_<service>   the repo digest the image of the service's
 #                            container reports (default: the image pinned in
 #                            the compose.yml last brought up)
-#   http_status              what curl answers (reconcile.sh makes no request
-#                            yet)
+#   rocky_version            the version Rocky reports (default: the one in the
+#                            tag of its image)
+#   seed_fails               `manage.py loaddata` fails
+#   image_missing_<service>  the image of the service's container is gone
+#   inspect_misses_<service> `docker inspect` leaves out the service's container
+#   login_status             the HTTP status of /en/login/ (default 200)
+#   login_status_<release>   the same, while <release> is the one brought up
+#   login_form               the form in that page (default: with the field
+#                            auth-username); empty: no form
+#   crisis_status            the HTTP status of /en/crisis-room/ without a
+#                            session (default 302, to the login page; 200: open)
+#   crisis_status_<release>  the same, while <release> is the one brought up
+#   crisis_redirect          where that 302 goes (default /en/login/)
+#   api_status, debug_page   the HTTP status and the body of a missing path under
+#                            /api/ (default 404 and a plain page)
+#   rocky_refused            how many more requests to Rocky are refused first
+#   refused_login, refused_crisis, refused_api
+#                            the same, for one of the three pages
+#   cut_login, cut_crisis, cut_api
+#                            that page is cut off: its status is reported, the
+#                            body is what the file holds, and curl fails
+#   disk_full                curl can write no page, and fails with its status
+#                            printed; /dev/null still works
+# Nothing up, or Rocky stopped: every request is refused.
 # Assumes git, jq, flock (util-linux) and coreutils are on PATH: this file
 # installs nothing. `sleep` is a stub too, so retries take no time.
 # Runs the script with `sh` (dash on Debian and Ubuntu).
@@ -187,6 +212,9 @@ state() { jq -r "$@" "$OKAT_ROOT/state.json"; }
 calls() { cat "$STUB_DIR/calls.log" 2>/dev/null || true; }
 ups() { calls | grep '^docker compose .* up ' || true; }
 dumps() { calls | grep '^docker compose .* exec .*pg_dumpall' || true; }
+stops() { calls | grep '^docker compose .* stop' || true; }
+seeds() { calls | grep '^docker compose .* loaddata ' || true; }
+asks() { calls | grep -c '^curl ' || true; }
 clear_calls() { rm -f "$STUB_DIR/calls.log"; }
 # absent <grep args>: no match. Not `! grep`: bats ignores a failing `!` line
 # unless it is the last of its test.
@@ -194,6 +222,7 @@ absent() { if grep "$@"; then return 1; fi; }
 
 # by_hand <release>: a person brings <release> up.
 by_hand() {
+  rm -f "$STUB_DIR"/stopped_*
   echo "$1" >"$STUB_DIR/last_up"
   cp "$OKAT_ROOT/releases/$1/compose.yml" "$STUB_DIR/up_compose"
   echo "$STUB_DIR/up_compose" >"$STUB_DIR/last_compose"
@@ -249,8 +278,8 @@ digest() { printf "$1%.0s" $(seq 64); }
   [ "$(st '[.running.images[] | has("differs")] | any')" = false ]
   write_compose "" "" second
   set_image katalogus "$(ok boefjes "$OK_REF2")"
-  # normalizer pins the same as boefje, but runs another digest.
-  echo "docker.underdark.nl/librekat/openkat-boefjes@sha256:$(digest e)" >"$STUB_DIR/image_digest_normalizer"
+  # normalizer pins the same as boefje; its image has a second digest, listed first.
+  printf 'docker.underdark.nl/librekat/openkat-boefjes@sha256:%s\n' "$(digest e)" "$D1" >"$STUB_DIR/image_digest_normalizer"
   deploy second
   [ "$(st '.running.images | keys | join(" ")')" = "boefjes bytes mula octopoes postgres rocky xtdb" ]
   [ "$(st .running.images.boefjes.ref)" = "$(ok boefjes)" ]
@@ -1011,8 +1040,7 @@ EOF
   # adopt checks the image of every one of the fourteen.
   run reconcile adopt "$REL"
   [ "$status" -eq 0 ]
-  [ "$(calls | grep -c '^docker compose .* ps -a -q ')" -ge 14 ]
-  for s in $SERVICES; do calls | grep -q "^docker compose .* ps -a -q $s\$"; done
+  for s in $SERVICES; do calls | grep '^docker inspect .*com.docker.compose.service' | tail -n 1 | grep -qw "id-$s"; done
 }
 
 # --- What verification asks of the services ---
@@ -1048,6 +1076,936 @@ EOF
   reconcile
   [ "$(st .state)" = failed ]
   [[ "$(st .last_attempt.error)" == *": rocky (unhealthy, running), caddy (no container)" ]]
+}
+
+@test "a release is verified when every service is healthy, the login page asks for a login, and Rocky reports the pinned version" {
+  push first
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .warning)" = null ]
+  calls | grep '^curl .* -H Host: openkat.open-regels.nl .*http://127.0.0.1:8000/en/login/$'
+  calls | grep '^curl .* -H Host: openkat.open-regels.nl .*http://127.0.0.1:8000/en/crisis-room/$'
+  calls | grep '^curl .* -H Host: openkat.open-regels.nl .*http://127.0.0.1:8000/api/v1/__okat_probe__/$'
+  [ "$(calls | grep '__version__')" = "docker compose -p openkat -f $OKAT_ROOT/releases/$REL/compose.yml --env-file $OKAT_ROOT/.env exec -T rocky python3 -c from rocky.version import __version__; print(__version__)" ]
+  [ -z "$(stops)" ]
+}
+
+@test "Rocky reporting another version fails verification" {
+  push first
+  echo 1.22.1 >"$STUB_DIR/rocky_version"
+  reconcile
+  [ "$(st .state)" = failed ]
+  [[ "$(st .last_attempt.error)" == *"Rocky reports version 1.22.1, release $REL pins 1.23.0" ]]
+  [ -z "$(stops)" ]
+  # Nor does one that reports nothing pass.
+  : >"$STUB_DIR/rocky_version"
+  write_compose "" "" second
+  push second
+  reconcile
+  [ "$(st .state)" = failed ]
+  [[ "$(st .last_attempt.error)" == *"Rocky reports version none"* ]]
+}
+
+@test "a container running another digest than compose.yml pins fails verification" {
+  push first
+  echo "docker.underdark.nl/librekat/openkat-rocky@sha256:$D2" >"$STUB_DIR/image_digest_rocky"
+  reconcile
+  [ "$(st .state)" = failed ]
+  [[ "$(st .last_attempt.error)" == *"rocky does not run the image release $REL pins"* ]]
+}
+
+@test "every service is held to its digest, not one for each image" {
+  for s in $SERVICES; do
+    write_compose "" "" "digest of $s"
+    push "digest of $s"
+    ref=$(sed -n "/^  $s:/,/image:/ s/^    image: //p" "$WORK/deployment/openkat/compose.yml")
+    echo "$(echo "$ref" | sed 's/:[^:/]*@.*//')@sha256:$(digest e)" >"$STUB_DIR/image_digest_$s"
+    reconcile
+    [ "$(st .state)" = failed ]
+    [ "$(st .last_attempt.release)" = "$REL" ]
+    [[ "$(st .last_attempt.error)" == *"$s does not run the image release $REL pins"* ]]
+    rm "$STUB_DIR/image_digest_$s"
+  done
+}
+
+@test "one docker inspect answers for the images of all containers" {
+  deploy first
+  clear_calls
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(calls | grep -c '^docker inspect ')" -eq 1 ]
+  [ "$(calls | grep -c '^docker image inspect ')" -eq 1 ]
+}
+
+@test "a container or an image that docker leaves out fails verification" {
+  push first
+  touch "$STUB_DIR/inspect_misses_normalizer"
+  reconcile
+  [ "$(st .state)" = failed ]
+  [[ "$(st .last_attempt.error)" == *"which images the containers of release $REL run cannot be told"* ]]
+  rm "$STUB_DIR/inspect_misses_normalizer"
+  touch "$STUB_DIR/image_missing_normalizer"
+  write_compose "" "" second
+  push second
+  reconcile
+  [ "$(st .state)" = failed ]
+  [[ "$(st .last_attempt.error)" == *"which images the containers of release $REL run cannot be told"* ]]
+}
+
+@test "digests that cannot be put beside the containers fail verification" {
+  mkdir "$BATS_TEST_TMPDIR/bin"
+  printf '#!/bin/sh\ncase $* in *digests*) exit 1 ;; esac\nexec %s "$@"\n' "$(command -v paste)" >"$BATS_TEST_TMPDIR/bin/paste"
+  chmod +x "$BATS_TEST_TMPDIR/bin/paste"
+  push first
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" reconcile
+  [ "$(st .state)" = failed ]
+  [[ "$(st .last_attempt.error)" == *"which images the containers of release $REL run cannot be told"* ]]
+  [[ "$(st .last_attempt.error)" != *"does not run the image"* ]]
+}
+
+@test "a service of the running release with another digest is recreated, alone" {
+  deploy first
+  echo "docker.underdark.nl/librekat/openkat-boefjes@sha256:$D2" >"$STUB_DIR/image_digest_katalogus"
+  clear_calls
+  reconcile
+  [ "$(st .state)" = failed ]
+  [[ "$(ups | tail -n 1)" == *" --force-recreate --no-deps katalogus" ]]
+  [ "$(st .last_attempt.result)" = reapply-failed ]
+}
+
+@test "another answer of the login page, the crisis room or the missing path fails verification, and stops nothing" {
+  n=0
+  while read -r file value text; do
+    n=$((n + 1))
+    echo "$value" >"$STUB_DIR/$file"
+    write_compose "" "" "answer $n"
+    push "answer $n"
+    clear_calls
+    reconcile
+    [ "$(st .state)" = failed ]
+    [[ "$(st .last_attempt.error)" == *"$text"* ]]
+    absent '^sleep' "$STUB_DIR/calls.log"
+    [ -z "$(stops)" ]
+    [ ! -e "$OKAT_ROOT/hold" ]
+    rm "$STUB_DIR/$file"
+  done <<EOF
+login_status 500 /en/login/ answered 500, expected 200
+crisis_status 500 /en/crisis-room/ answered 500, expected a redirect to the login page
+crisis_redirect /en/onboarding/ /en/crisis-room/ answered 302, expected a redirect to the login page
+api_status 500 /api/v1/__okat_probe__/ answered 500, expected 404
+EOF
+  [ "$n" -eq 4 ]
+}
+
+@test "verification waits for a Rocky that does not answer yet, up to OKAT_VERIFY_TRIES" {
+  push first
+  echo 27 >"$STUB_DIR/rocky_refused" # nine looks at three pages
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(calls | grep -c '^sleep 3$')" -eq 9 ]
+  write_compose "" "" second
+  push second
+  echo 99 >"$STUB_DIR/rocky_refused"
+  export OKAT_VERIFY_TRIES=4
+  clear_calls
+  reconcile
+  [ "$(st .state)" = broken ] # the restore gets no answer either
+  [[ "$(st .last_attempt.error)" == *"gave no answer in 4 tries" ]]
+  [ "$(calls | grep -c '^sleep 3$')" -eq 6 ]
+  [ -z "$(stops)" ]
+  [ ! -e "$OKAT_ROOT/hold" ]
+}
+
+@test "one lost request to any of the three pages is repeated" {
+  for p in login crisis api; do
+    write_caddy "$p"
+    push "$p"
+    echo 1 >"$STUB_DIR/refused_$p"
+    clear_calls
+    reconcile
+    [ "$(st .state)" = running ]
+    [ "$(st .running.release)" = "$REL" ]
+    [ "$(calls | grep -c '^sleep 3$')" -eq 1 ]
+  done
+}
+
+@test "a page that never answers fails verification after the last try" {
+  export OKAT_VERIFY_TRIES=3
+  for p in crisis api; do
+    write_caddy "$p"
+    push "$p"
+    echo 99 >"$STUB_DIR/refused_$p"
+    clear_calls
+    reconcile
+    [ "$(st .state)" = failed ]
+    [[ "$(st .last_attempt.error)" == *"gave no answer in 3 tries" ]]
+    [ "$(calls | grep -c '^sleep 3$')" -eq 2 ]
+    rm "$STUB_DIR/refused_$p"
+  done
+  [ -z "$(stops)" ]
+}
+
+@test "the tries are counted over the three pages together" {
+  export OKAT_VERIFY_TRIES=4
+  push first
+  echo 2 >"$STUB_DIR/refused_login"
+  echo 99 >"$STUB_DIR/refused_api"
+  reconcile
+  [ "$(st .state)" = failed ]
+  [ "$(calls | grep -c '^sleep 3$')" -eq 3 ]
+}
+
+@test "an open page or a wrong answer ends the tries at once, whatever else is lost" {
+  push first
+  echo 99 >"$STUB_DIR/refused_login"
+  echo 500 >"$STUB_DIR/crisis_status"
+  reconcile
+  [ "$(st .state)" = failed ]
+  [[ "$(st .last_attempt.error)" == *"/en/crisis-room/ answered 500"* ]]
+  absent '^sleep' "$STUB_DIR/calls.log"
+  write_caddy second
+  push second
+  echo 200 >"$STUB_DIR/crisis_status"
+  reconcile
+  [ "$(st .state)" = held ]
+  absent '^sleep' "$STUB_DIR/calls.log"
+  stopped_once "$REL"
+}
+
+@test "a running Rocky that gives no answer is recreated" {
+  deploy first
+  echo 999 >"$STUB_DIR/rocky_refused"
+  export OKAT_VERIFY_TRIES=2
+  clear_calls
+  reconcile
+  [ "$(st .last_attempt.result)" = reapply-failed ]
+  [[ "$(ups | tail -n 1)" == *" --force-recreate --no-deps rocky" ]]
+  [ -z "$(stops)" ]
+}
+
+# --- The seed ---
+
+@test "after a release with other OpenKAT images the seed is loaded before verification" {
+  deploy first # a first deploy loads it too
+  [ "$(seeds)" = "docker compose -p openkat -f $OKAT_ROOT/releases/$REL/compose.yml --env-file $OKAT_ROOT/.env exec -T rocky python3 manage.py loaddata OOI_database_seed.json" ]
+  clear_calls
+  write_compose "$OK_REF2" "" second
+  deploy second
+  order=$(calls | sed -n 's/^docker compose .* up .*/up/p; s/^docker compose .* loaddata .*/seed/p; s/^docker compose .* ps -a --format json$/ps/p; s/^curl .*/curl/p' | uniq | tr '\n' ' ')
+  [ "$order" = "up seed ps curl " ]
+}
+
+@test "the seed is loaded when the image of one OpenKAT service changes" {
+  deploy first
+  write_compose "" "" second
+  set_image katalogus "$(ok boefjes "$OK_REF2")"
+  clear_calls
+  deploy second
+  [ "$(seeds | wc -l)" -eq 1 ]
+}
+
+@test "a Caddyfile-only release loads no seed" {
+  deploy first
+  clear_calls
+  write_caddy second
+  deploy second
+  [ -z "$(seeds)" ]
+  # Nor does one with another PostgreSQL, or a run on the running release.
+  write_compose "" "$PG_MINOR" third
+  deploy third
+  echo unhealthy >"$STUB_DIR/ps_health"
+  touch "$STUB_DIR/up_heals"
+  reconcile
+  [ "$(st .state)" = running ]
+  [ -z "$(seeds)" ]
+}
+
+@test "a failing seed load fails the deploy" {
+  push first
+  touch "$STUB_DIR/seed_fails"
+  run reconcile
+  [ "$status" -eq 0 ]
+  [ "$(st .state)" = failed ]
+  [ "$(st .running)" = null ]
+  [ ! -e "$OKAT_ROOT/hold" ]
+  [[ "$(st .last_attempt.error)" == *"loading the seed of release $REL failed"* ]]
+  [[ "$output" == *"No fixture named"* ]] # in the journal only
+  absent -q "No fixture named" "$STATUS"
+  # The next release still loads it: none ran yet.
+  rm "$STUB_DIR/seed_fails"
+  write_caddy second
+  clear_calls
+  deploy second
+  [ "$(seeds | wc -l)" -eq 1 ]
+}
+
+@test "a failing seed load after an image change restores nothing and holds" {
+  deploy first
+  first=$REL
+  write_compose "$OK_REF2" "" second
+  push second
+  touch "$STUB_DIR/seed_fails"
+  clear_calls
+  reconcile
+  [ "$(ups | wc -l)" -eq 1 ]
+  [ "$(st .state)" = failed ]
+  [ "$(st .previous.release)" = "$first" ]
+  grep -qx "dump: $(st .last_backup.file)" "$OKAT_ROOT/hold"
+  # Fixed forward with the same images, it is loaded then.
+  rm "$OKAT_ROOT/hold" "$STUB_DIR/seed_fails"
+  write_compose "$OK_REF2" "" third
+  clear_calls
+  deploy third
+  [ "$(seeds | wc -l)" -eq 1 ]
+}
+
+# --- An open site is stopped, unless a restore replaces it ---
+
+STOPPED="the site was open and has been stopped"
+OPEN="stopping it failed: the site may still be open"
+# What stays in last_attempt and the hold file: a fact that does not go stale.
+NOT_STOPPED="the site was open and stopping it failed"
+WHY="GET http://127.0.0.1:8000/en/crisis-room/ answered 200 without a session"
+
+# stopped_once <release>: exactly one stop, of every service but PostgreSQL.
+stopped_once() {
+  [ "$(stops)" = "docker compose -p openkat -f $OKAT_ROOT/releases/$1/compose.yml --env-file $OKAT_ROOT/.env stop $(echo "$SERVICES" | sed 's/ postgres / /')" ]
+  [[ "$(stops)" == *" caddy" ]]
+}
+
+# opened: the site is open from now on; closed_again: no more.
+opened() { echo 200 >"$STUB_DIR/crisis_status"; }
+closed_again() { rm "$STUB_DIR/crisis_status"; }
+
+@test "a login page without the login form: the stack is stopped and the hold file written" {
+  push first
+  : >"$STUB_DIR/login_form"
+  reconcile
+  stopped_once "$REL"
+  [ "$(st .state)" = held ]
+  [ "$(st .running)" = null ]
+  [ "$(cat "$OKAT_ROOT/hold")" = "release $REL: $STOPPED (GET http://127.0.0.1:8000/en/login/ answered 200 without the login form)" ]
+  [ "$(st .hold_reason)" = "$(cat "$OKAT_ROOT/hold")" ]
+}
+
+@test "Django's debug page on a missing path: the stack is stopped and the hold file written" {
+  push first
+  echo "Using the URLconf" >"$STUB_DIR/debug_page"
+  reconcile
+  stopped_once "$REL"
+  [ "$(st .state)" = held ]
+  [ "$(cat "$OKAT_ROOT/hold")" = "release $REL: $STOPPED (GET http://127.0.0.1:8000/api/v1/__okat_probe__/ answered with Django's debug page: DEBUG is on)" ]
+}
+
+@test "the debug page counts while the login page does not work" {
+  deploy first
+  echo "Using the URLconf" >"$STUB_DIR/debug_page"
+  echo 500 >"$STUB_DIR/login_status"
+  reconcile
+  stopped_once "$REL"
+  [ "$(st .state)" = held ]
+}
+
+@test "a login page that is cut off is no answer, and stops nothing" {
+  export OKAT_VERIFY_TRIES=2
+  deploy first
+  for body in "" "<title>OpenKAT</title><form"; do
+    printf '%s' "$body" >"$STUB_DIR/cut_login"
+    # On an ordinary run.
+    reconcile
+    [ "$(st .state)" = failed ]
+    [ "$(st .last_attempt.result)" = reapply-failed ]
+    [[ "$(st .last_attempt.error)" == *"/en/login/ gave no answer in 2 tries" ]]
+    [ ! -e "$OKAT_ROOT/hold" ]
+    # On a held run.
+    echo "manual work" >"$OKAT_ROOT/hold"
+    reconcile
+    [ "$(st .state)" = held ]
+    [ "$(st .warning)" = null ]
+    [ -z "$(stops)" ]
+    rm "$OKAT_ROOT/hold"
+  done
+  rm "$STUB_DIR/cut_login"
+  reconcile
+  [ "$(st .state)" = running ]
+}
+
+@test "the debug page counts also when it is cut off" {
+  deploy first
+  echo "Using the URLconf" >"$STUB_DIR/cut_api"
+  reconcile
+  stopped_once "$REL"
+  [ "$(st .state)" = held ]
+}
+
+@test "a crisis room that answers 200 is open, also when it is cut off" {
+  deploy first
+  opened
+  printf '<title>Open' >"$STUB_DIR/cut_crisis"
+  reconcile
+  stopped_once "$REL"
+  [ "$(st .state)" = held ]
+  [ "$(cat "$OKAT_ROOT/hold")" = "release $REL: $STOPPED ($WHY)" ]
+}
+
+@test "a redirect of the crisis room that is cut off is no answer" {
+  export OKAT_VERIFY_TRIES=2
+  deploy first
+  : >"$STUB_DIR/cut_crisis"
+  reconcile
+  [ "$(st .last_attempt.result)" = reapply-failed ]
+  [[ "$(st .last_attempt.error)" == *"/en/crisis-room/ gave no answer in 2 tries" ]]
+  [ -z "$(stops)" ]
+}
+
+@test "while no page can be written, only an open crisis room is seen" {
+  export OKAT_VERIFY_TRIES=2
+  deploy first
+  touch "$STUB_DIR/disk_full"
+  : >"$STUB_DIR/login_form"
+  echo "Using the URLconf" >"$STUB_DIR/debug_page"
+  reconcile
+  [ "$(st .state)" = failed ]
+  [ -z "$(stops)" ]
+  opened
+  reconcile
+  stopped_once "$REL"
+  [ "$(st .state)" = held ]
+}
+
+# restored_over_an_open_one: a Caddyfile-only release is open; the one before it
+# is brought up again, but its normalizer has exited.
+restored_over_an_open_one() {
+  deploy first
+  first=$REL
+  write_caddy second
+  push second
+  echo 200 >"$STUB_DIR/crisis_status_$REL"
+  echo exited >"$STUB_DIR/ps_state_normalizer_$first"
+}
+
+@test "open, and the restored release is unhealthy but closed: nothing is stopped" {
+  restored_over_an_open_one
+  reconcile
+  [ "$(ups | wc -l)" -eq 3 ]
+  [ -z "$(stops)" ]
+  [ ! -e "$OKAT_ROOT/hold" ]
+  [ "$(st .state)" = broken ]
+  [[ "$(st .warning)" == "restore of $first failed"*"normalizer (exited)" ]]
+}
+
+@test "open, and the restored release is unhealthy and open too: stopped, naming that one" {
+  restored_over_an_open_one
+  echo 200 >"$STUB_DIR/crisis_status_$first"
+  reconcile
+  stopped_once "$first"
+  [ "$(st .state)" = broken ]
+  [ "$(cat "$OKAT_ROOT/hold")" = "release $first: $STOPPED ($WHY)" ]
+}
+
+@test "open, and the restored release is unhealthy and gives no clear answer: nothing is stopped" {
+  restored_over_an_open_one
+  echo 500 >"$STUB_DIR/login_status_$first"
+  reconcile
+  [ -z "$(stops)" ]
+  [ ! -e "$OKAT_ROOT/hold" ]
+  [ "$(st .state)" = broken ]
+}
+
+@test "open, the restore does not come up, and there is no clear answer: the open one is stopped" {
+  deploy first
+  touch "$STUB_DIR/up_fails_$REL"
+  write_caddy second
+  push second
+  echo 200 >"$STUB_DIR/crisis_status_$REL"
+  # verify asks three pages; nothing replaced this release after that.
+  mkdir "$BATS_TEST_TMPDIR/bin"
+  printf '#!/bin/sh\n[ "$(grep -c "^curl" "%s/calls.log")" -lt 6 ] || echo 99 >"%s/rocky_refused"\nexec "%s" "$@"\n' \
+    "$STUB_DIR" "$STUB_DIR" "$SRC/test/stubs/curl" >"$BATS_TEST_TMPDIR/bin/curl"
+  chmod +x "$BATS_TEST_TMPDIR/bin/curl"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" reconcile
+  stopped_once "$REL"
+  [[ "$(cat "$OKAT_ROOT/hold")" == "release $REL: $STOPPED"* ]]
+}
+
+@test "an open running site is stopped before anything is repaired" {
+  deploy first
+  echo unhealthy >"$STUB_DIR/ps_health_scheduler"
+  opened
+  clear_calls
+  reconcile
+  stopped_once "$REL"
+  [ -z "$(ups)" ]
+  [ "$(st .state)" = held ]
+  [ "$(st .last_attempt.result)" = reapply-failed ]
+  [[ "$(st .last_attempt.error)" == "$WHY"*"$STOPPED" ]]
+  [ "$(st .warning)" = "running release $REL is open: $WHY; $STOPPED" ]
+}
+
+@test "open after a first deploy: the stack is stopped and held" {
+  push first
+  opened
+  reconcile
+  stopped_once "$REL"
+  [ "$(st .state)" = held ]
+  [ "$(st .running)" = null ]
+  [ "$(cat "$OKAT_ROOT/hold")" = "release $REL: $STOPPED ($WHY)" ]
+  [[ "$(st .warning)" == *"$STOPPED"* ]]
+  [ "$(st .last_attempt.result)" = failed ]
+  [[ "$(st .last_attempt.error)" == *"$WHY"*"$STOPPED"* ]]
+}
+
+@test "after that stop, later runs start nothing and still say why; without the hold a new release deploys" {
+  push first
+  opened
+  reconcile
+  clear_calls
+  reconcile
+  write_compose "" "" second
+  push second
+  reconcile
+  [ -z "$(ups)" ]
+  [ -z "$(stops)" ]
+  [ "$(st .state)" = held ]
+  [[ "$(st .hold_reason)" == *"$STOPPED"* ]]
+  closed_again
+  rm "$OKAT_ROOT/hold"
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$REL" ]
+  [ -z "$(dumps)" ]
+}
+
+@test "open after an image change: the stack is stopped and the hold file written" {
+  deploy first
+  first=$REL
+  write_compose "$OK_REF2" "" second
+  push second
+  echo 200 >"$STUB_DIR/crisis_status_$REL"
+  reconcile
+  stopped_once "$REL"
+  [ "$(st .state)" = held ]
+  [ "$(st .previous.release)" = "$first" ]
+  [ "$(head -n 1 "$OKAT_ROOT/hold")" = "deploy of release $REL failed after an image change; nothing restored" ]
+  grep -q "$(st .last_backup.file)" "$OKAT_ROOT/hold"
+  [[ "$(st .warning)" == *"hold file written"*"$STOPPED"* ]]
+  clear_calls
+  reconcile
+  [ -z "$(ups)" ]
+  [ "$(st .state)" = held ]
+  [[ "$(st .last_attempt.error)" == *"$STOPPED"* ]]
+}
+
+@test "open after the restore too: the stack is stopped" {
+  deploy first
+  first=$REL
+  write_compose "" "" second
+  push second
+  opened
+  reconcile
+  [ "$(ups | wc -l)" -eq 3 ]
+  stopped_once "$first"
+  [ "$(st .state)" = broken ]
+  [ "$(st .running)" = null ]
+  [[ "$(st .warning)" == "restore of $first failed"*"$STOPPED"* ]]
+  [ -e "$OKAT_ROOT/hold" ]
+  clear_calls
+  reconcile
+  [ -z "$(ups)" ]
+}
+
+@test "open, and the restore does not come up: the stack is stopped" {
+  deploy first
+  touch "$STUB_DIR/up_fails_$REL"
+  write_compose "" "" second
+  push second
+  echo 200 >"$STUB_DIR/crisis_status_$REL"
+  reconcile
+  stopped_once "$REL"
+  [ "$(st .state)" = broken ]
+  [[ "$(cat "$OKAT_ROOT/hold")" == *"$STOPPED ($WHY)" ]]
+}
+
+@test "open, and the restore succeeds: nothing is stopped" {
+  deploy first
+  first=$REL
+  write_compose "" "" second
+  push second
+  echo 200 >"$STUB_DIR/crisis_status_$REL"
+  reconcile
+  [ -z "$(stops)" ]
+  [ "$(st .running.release)" = "$first" ]
+  [ "$(st .last_attempt.result)" = restored ]
+  [ "$(st .warning)" = null ]
+  [ ! -e "$OKAT_ROOT/hold" ]
+}
+
+@test "open on the running release: the stack is stopped and held" {
+  deploy first
+  opened
+  reconcile
+  stopped_once "$REL"
+  absent -q -e --force-recreate "$STUB_DIR/calls.log"
+  [ "$(st .state)" = held ]
+  [ "$(st .last_attempt.result)" = reapply-failed ]
+  [[ "$(st .last_attempt.error)" == *"$STOPPED"* ]]
+  [[ "$(st .warning)" == *"$STOPPED"* ]]
+  [ "$(cat "$OKAT_ROOT/hold")" = "release $REL: $STOPPED ($WHY)" ]
+  clear_calls
+  reconcile
+  [ -z "$(ups)" ]
+  [ "$(st .state)" = held ]
+  [ "$(st .hold_reason)" = "release $REL: $STOPPED ($WHY)" ]
+}
+
+@test "open on the running release while the target is a failed one: stopped and held" {
+  fail_next
+  opened
+  reconcile
+  stopped_once "$FIRST"
+  [ "$(st .state)" = held ]
+  [ "$(st .last_attempt.release)" = "$REL" ]
+  [[ "$(st .last_attempt.error)" != *"$STOPPED"* ]]
+  [ "$(cat "$OKAT_ROOT/hold")" = "release $FIRST: $STOPPED ($WHY)" ]
+}
+
+@test "a stop that fails is broken, and every later run says the site may be open and tries again" {
+  push first
+  opened
+  touch "$STUB_DIR/stop_fails"
+  reconcile
+  [ "$(st .state)" = broken ]
+  [[ "$(st .warning)" == *"$OPEN"* ]]
+  [ "$(cat "$OKAT_ROOT/hold")" = "release $REL: $NOT_STOPPED ($WHY)" ]
+  for _ in 1 2; do
+    clear_calls
+    reconcile
+    [ -z "$(ups)" ]
+    [ "$(stops | wc -l)" -eq 1 ]
+    [ "$(st .state)" = held ]
+    [[ "$(st .warning)" == *"$OPEN"* ]]
+  done
+  [[ "$(st .last_attempt.error)" == *"$NOT_STOPPED"* ]]
+  absent 'may still be open' "$OKAT_ROOT/state.json"
+  # Without the hold file it is broken again.
+  rm "$OKAT_ROOT/hold"
+  reconcile
+  [ "$(st .state)" = broken ]
+}
+
+@test "a stop that fails after an image change is broken, and every held run says the site may be open" {
+  deploy first
+  write_compose "$OK_REF2" "" second
+  push second
+  echo 200 >"$STUB_DIR/crisis_status_$REL"
+  touch "$STUB_DIR/stop_fails"
+  reconcile
+  [ "$(st .state)" = broken ]
+  [[ "$(st .warning)" == *"$OPEN"* ]]
+  [ "$(head -n 1 "$OKAT_ROOT/hold")" = "deploy of release $REL failed after an image change; nothing restored" ]
+  reconcile
+  [ "$(st .state)" = held ]
+  [[ "$(st .warning)" == *"$OPEN"* ]]
+}
+
+@test "a stop that fails on the running release is broken, and held" {
+  deploy first
+  opened
+  touch "$STUB_DIR/stop_fails"
+  reconcile
+  [ "$(st .state)" = broken ]
+  [[ "$(st .warning)" == *"$OPEN"* ]]
+  [ "$(cat "$OKAT_ROOT/hold")" = "release $REL: $NOT_STOPPED ($WHY)" ]
+}
+
+@test "a stop after which the site is still open counts as failed" {
+  push first
+  opened
+  touch "$STUB_DIR/stop_misses"
+  reconcile
+  [ "$(st .state)" = broken ]
+  [[ "$(st .warning)" == *"$OPEN"* ]]
+}
+
+@test "a stop that failed is repeated on the next run, and the status follows" {
+  deploy first
+  opened
+  touch "$STUB_DIR/stop_fails"
+  reconcile
+  [ "$(st .state)" = broken ]
+  rm "$STUB_DIR/stop_fails"
+  clear_calls
+  reconcile
+  stopped_once "$REL"
+  [ "$(st .state)" = held ]
+  [ "$(st .warning)" = "$STOPPED" ]
+  [ "$(st .hold_reason)" = "release $REL: $STOPPED ($WHY)" ]
+  [[ "$(st .last_attempt.error)" == *"$STOPPED"* ]]
+  absent "$NOT_STOPPED" "$STATUS"
+  absent 'may still be open' "$STATUS"
+}
+
+@test "broken by a failed stop becomes held once a stop works, also when the fetch fails" {
+  push first
+  opened
+  touch "$STUB_DIR/stop_fails"
+  reconcile
+  [ "$(st .state)" = broken ]
+  rm "$STUB_DIR/stop_fails"
+  export OKAT_REPO_URL="$BATS_TEST_TMPDIR/missing.git"
+  reconcile
+  [ "$(st .state)" = held ]
+  [[ "$(st .warning)" == "fetch of"*"$STOPPED" ]]
+}
+
+@test "broken by a failed restore stays broken when a repeated stop works" {
+  deploy first
+  write_compose "" "" second
+  push second
+  opened
+  touch "$STUB_DIR/stop_fails"
+  reconcile
+  [ "$(st .state)" = broken ]
+  rm "$STUB_DIR/stop_fails"
+  export OKAT_REPO_URL="$BATS_TEST_TMPDIR/missing.git"
+  reconcile
+  [[ "$(st .warning)" == *"$STOPPED"* ]]
+  [ "$(st .state)" = broken ]
+}
+
+@test "the stop on a later run uses the release that was open, not any release" {
+  push first
+  opened
+  touch "$STUB_DIR/stop_fails"
+  reconcile
+  # Another release directory, first in the listing, with other services.
+  mkdir "$OKAT_ROOT/releases/000000000000"
+  printf 'services:\n  other:\n    image: x\n' >"$OKAT_ROOT/releases/000000000000/compose.yml"
+  rm "$STUB_DIR/stop_fails"
+  clear_calls
+  reconcile
+  stopped_once "$REL"
+}
+
+@test "once the site asks for a login again, nothing says that it may be open" {
+  deploy first
+  opened
+  touch "$STUB_DIR/stop_fails"
+  reconcile
+  grep -q 'may still be open' "$STATUS"
+  closed_again
+  # Also while held: the question at the end of the run gets the answer.
+  reconcile
+  [ "$(st .state)" = held ]
+  absent 'may still be open' "$STATUS"
+  rm "$OKAT_ROOT/hold"
+  reconcile
+  [ "$(st .state)" = running ]
+  absent 'may still be open' "$STATUS"
+}
+
+@test "once adopt verified the site, nothing says that it may be open" {
+  push first
+  opened
+  touch "$STUB_DIR/stop_fails"
+  reconcile
+  grep -q 'may still be open' "$STATUS"
+  closed_again
+  reconcile adopt "$REL"
+  [ "$(st .state)" = running ]
+  absent 'may still be open' "$STATUS"
+}
+
+@test "a site that a person stopped is not reported as open" {
+  push first
+  opened
+  touch "$STUB_DIR/stop_fails"
+  reconcile
+  grep -q 'may still be open' "$STATUS"
+  echo exited >"$STUB_DIR/ps_state_rocky"
+  reconcile
+  absent 'may still be open' "$STATUS"
+}
+
+@test "retry keeps saying that the site may be open, and stops nothing" {
+  push first
+  opened
+  touch "$STUB_DIR/stop_fails"
+  reconcile
+  clear_calls
+  reconcile retry "$REL"
+  [ "$(st .warning)" = "the site is open and $OPEN" ]
+  [ -z "$(stops)" ]
+}
+
+@test "while nobody confirmed that the site is closed, every run says that it may be open" {
+  deploy first
+  echo "manual work" >"$OKAT_ROOT/hold"
+  opened
+  touch "$STUB_DIR/stop_fails"
+  reconcile
+  # No answer, or another status, proves nothing.
+  echo 3 >"$STUB_DIR/rocky_refused"
+  reconcile
+  [[ "$(st .warning)" == *"$OPEN"* ]]
+  echo 503 >"$STUB_DIR/crisis_status"
+  reconcile
+  [[ "$(st .warning)" == *"$OPEN"* ]]
+  export OKAT_REPO_URL="$BATS_TEST_TMPDIR/missing.git"
+  reconcile
+  [[ "$(st .warning)" == "fetch of"*"$OPEN"* ]]
+  # And once each.
+  [ "$(grep -o 'may still be open' "$STATUS" | wc -l)" -eq 1 ]
+}
+
+@test "adopt refuses an open site, and never stops it" {
+  fail_next "$OK_REF2"
+  by_hand "$FIRST"
+  opened
+  before=$(cat "$OKAT_ROOT/hold" "$OKAT_ROOT/state.json")
+  run reconcile adopt "$FIRST"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"$WHY"* ]]
+  [ -z "$(stops)" ]
+  [ "$(cat "$OKAT_ROOT/hold" "$OKAT_ROOT/state.json")" = "$before" ]
+}
+
+@test "no answer or a server error on the running release stops nothing" {
+  deploy first
+  export OKAT_VERIFY_TRIES=2
+  for f in login_status crisis_status api_status; do
+    echo 503 >"$STUB_DIR/$f"
+    reconcile
+    [ "$(st .last_attempt.result)" = reapply-failed ]
+    rm "$STUB_DIR/$f"
+  done
+  echo 999 >"$STUB_DIR/rocky_refused"
+  reconcile
+  [ "$(st .last_attempt.result)" = reapply-failed ]
+  [ "$(st .state)" = failed ]
+  [ -z "$(stops)" ]
+  [ ! -e "$OKAT_ROOT/hold" ]
+}
+
+# --- A run that verified nothing asks once more ---
+
+@test "a deploy whose up fails while the site is open: stopped" {
+  push first
+  opened
+  touch "$STUB_DIR/up_fails_late_$REL"
+  reconcile
+  stopped_once "$REL"
+  [ "$(st .state)" = held ]
+  [[ "$(st .last_attempt.error)" == *"compose up"*"$STOPPED"* ]]
+}
+
+@test "a failed seed load with an open site: stopped" {
+  push first
+  opened
+  touch "$STUB_DIR/seed_fails"
+  reconcile
+  stopped_once "$REL"
+  [ "$(st .state)" = held ]
+}
+
+@test "a site that comes up after its deploy failed is asked on later runs" {
+  push first
+  touch "$STUB_DIR/up_fails_$REL"
+  reconcile
+  [ -z "$(stops)" ]
+  by_hand "$REL"
+  opened
+  clear_calls
+  reconcile
+  stopped_once "$REL"
+  [ -z "$(ups)" ]
+  [ "$(st .state)" = held ]
+  [[ "$(st .warning)" == *"$STOPPED"* ]]
+}
+
+@test "an unhealthy running stack with an open site: stopped and held" {
+  deploy first
+  echo unhealthy >"$STUB_DIR/ps_health"
+  opened
+  reconcile
+  stopped_once "$REL"
+  [ "$(st .state)" = held ]
+  [ "$(cat "$OKAT_ROOT/hold")" = "release $REL: $STOPPED ($WHY)" ]
+}
+
+@test "while a person holds, an open site is stopped and the state and hold file stay" {
+  deploy first
+  echo "manual work" >"$OKAT_ROOT/hold"
+  clear_calls
+  reconcile
+  [ "$(asks)" -eq 3 ]
+  [ -z "$(stops)" ]
+  [ "$(st .warning)" = null ]
+  opened
+  reconcile
+  stopped_once "$REL"
+  [ "$(st .state)" = held ]
+  [ "$(st .hold_reason)" = "manual work" ]
+  [[ "$(st .warning)" == *"$STOPPED"* ]]
+  [ "$(cat "$OKAT_ROOT/hold")" = "manual work" ]
+}
+
+@test "a failed fetch still asks: an open running site is stopped and held" {
+  deploy first
+  export OKAT_REPO_URL="$BATS_TEST_TMPDIR/missing.git"
+  clear_calls
+  reconcile
+  [ "$(asks)" -eq 3 ]
+  [ "$(st .state)" = running ]
+  opened
+  reconcile
+  stopped_once "$REL"
+  [ "$(st .state)" = held ]
+  [[ "$(st .warning)" == "fetch of"*"$STOPPED"* ]]
+  [ "$(cat "$OKAT_ROOT/hold")" = "release $REL: $STOPPED ($WHY)" ]
+}
+
+@test "the question at the end is asked once, also without an answer" {
+  deploy first
+  echo "manual work" >"$OKAT_ROOT/hold"
+  echo 99 >"$STUB_DIR/rocky_refused"
+  clear_calls
+  reconcile
+  [ "$(asks)" -eq 3 ]
+  absent '^sleep' "$STUB_DIR/calls.log"
+  [ "$(st .state)" = held ]
+}
+
+# no_writes_after <pattern>: from the first call that matches on, state.json
+# cannot be written.
+no_writes_after() {
+  mkdir "$BATS_TEST_TMPDIR/bin"
+  printf '#!/bin/sh\ngrep -q "%s" "%s/calls.log" && exit 1\nexec %s "$@"\n' "$1" "$STUB_DIR" "$(command -v mv)" >"$BATS_TEST_TMPDIR/bin/mv"
+  chmod +x "$BATS_TEST_TMPDIR/bin/mv"
+  export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+}
+
+@test "a run that breaks off after it saw an open site still stops it" {
+  no_writes_after '^curl'
+  push first
+  opened
+  run reconcile
+  [ "$status" -ne 0 ]
+  stopped_once "$REL"
+  # And no later run starts it again.
+  [ "$(cat "$OKAT_ROOT/hold")" = "release $REL: $STOPPED ($WHY)" ]
+}
+
+@test "a run that breaks off before it verified anything still asks" {
+  no_writes_after ' up '
+  push first
+  touch "$STUB_DIR/up_fails_late_$REL"
+  opened
+  run reconcile
+  [ "$status" -ne 0 ]
+  stopped_once "$REL"
+  # And no later run starts it again.
+  [ "$(cat "$OKAT_ROOT/hold")" = "release $REL: $STOPPED ($WHY)" ]
 }
 
 # --- An older image never starts on data a newer one may have changed ---
