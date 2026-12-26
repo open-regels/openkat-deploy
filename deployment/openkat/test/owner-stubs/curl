@@ -1,0 +1,27 @@
+#!/bin/bash
+# Test stub for `curl`, used by owner.bats: the site as seen from the owner's
+# address. Logs its arguments. Driven by files in $STUB_DIR: status.json is the
+# body of /deploy-status.json; code_status, code_login and code_80 replace the
+# HTTP status; dead_status, dead_login and dead_80 hold the number curl fails with.
+PATH=/usr/local/bin:/usr/bin:/bin
+printf 'curl %s\n' "$*" >>"$STUB_DIR/argv.log"
+out=/dev/null
+prev=
+for a in "$@"; do
+  [ "$prev" != -o ] || out=$a
+  case $a in http*) url=$a ;; esac
+  prev=$a
+done
+case $url in
+  https://openkat.open-regels.nl/deploy-status.json) which=status code=200 ;;
+  https://openkat.open-regels.nl/en/login/) which=login code=200 ;;
+  http://openkat.open-regels.nl/) which=80 code=404 ;;
+  *) which=other code=418 ;;
+esac
+if [ -e "$STUB_DIR/dead_$which" ]; then
+  printf 000
+  exit "$(cat "$STUB_DIR/dead_$which")"
+fi
+[ "$which" != status ] || cat "$STUB_DIR/status.json" >"$out"
+[ ! -e "$STUB_DIR/code_$which" ] || code=$(cat "$STUB_DIR/code_$which")
+printf '%s' "$code"

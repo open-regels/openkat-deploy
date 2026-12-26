@@ -1,0 +1,13 @@
+#!/bin/sh
+# Test stub for `git` on the "VM", used by owner.bats: the real git, but the
+# public repository is the local bare one in $ORIGIN. Logs its arguments and its
+# environment.
+printf 'git %s\n' "$*" >>"$STUB_DIR/vm.argv"
+env >>"$STUB_DIR/vm.env.log"
+if [ -e "$STUB_DIR/no_github" ]; then
+  echo 'fatal: unable to access' >&2
+  exit 128
+fi
+PATH=/usr/local/bin:/usr/bin:/bin
+export PATH
+exec git -c "url.file://$ORIGIN.insteadOf=https://github.com/open-regels/openkat-deploy.git" "$@"

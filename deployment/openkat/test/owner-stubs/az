@@ -1,0 +1,167 @@
+#!/bin/bash
+# Test stub for `az`, used by owner.bats. Nothing reaches Azure. It refuses what
+# az would refuse: an unknown command, option, VM, group or subscription. The
+# script it is given runs here, as on the VM: with the parameters in its
+# environment, but not the empty ones. Logs its arguments and its environment.
+#
+# Driven by files in $STUB_DIR:
+#   fail_<verb>, fail_<verb>_<n>  the (nth) call prints this file on stderr and
+#                                 fails; <verb> is get-instance-view, create,
+#                                 look, result or delete
+#   signal_<verb>                 the signal that owner.sh gets during the call
+#   lost_create                   a create that fails has made nothing
+#   power                         what Azure says of the VM
+#   states                        a line per look: <executionState>|<provisioningState>.
+#                                 The last one stays. Without it: Succeeded.
+#   vm.env                        NAME=value lines for the environment on the VM
+#   vm.stdout                     replaces the output that the script gave
+#   late_output                   so many reads of the output give nothing
+# It writes to the file `wrong` what owner.sh should not have done.
+PATH=/usr/local/bin:/usr/bin:/bin
+printf 'az %s\n' "$*" >>"$STUB_DIR/argv.log"
+env >>"$STUB_DIR/az.env"
+refuse() {
+  echo "ERROR: $*" >&2
+  exit 2
+}
+
+command=
+while [ $# -gt 0 ]; do
+  case $1 in --*) break ;; esac
+  command+="${command:+ }$1"
+  shift
+done
+declare -A opt=()
+parameters=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    --protected-parameters)
+      shift
+      while [ $# -gt 0 ]; do
+        case $1 in --*) break ;; esac
+        parameters+=("$1")
+        shift
+      done
+      ;;
+    --yes | --instance-view | --no-wait)
+      opt[$1]=yes
+      shift
+      ;;
+    --subscription | --resource-group | --name | --vm-name | --query | --output | --location | \
+      --script | --timeout-in-seconds | --async-execution)
+      opt[$1]=$2
+      shift 2
+      ;;
+    *) refuse "unrecognized arguments: $1" ;;
+  esac
+done
+echo "$command" >>"$STUB_DIR/az.log"
+
+[ "${opt[--subscription]:-}" = "$TEST_SUBSCRIPTION" ] || refuse "Subscription '${opt[--subscription]:-}' not found. Check the spelling"
+[ "${opt[--resource-group]:-}" = rg-openkat ] || refuse '(ResourceGroupNotFound) group'
+[ "${opt[--vm-name]:-${opt[--name]:-}}" = vm-openkat ] || refuse '(ResourceNotFound) vm'
+managed=$STUB_DIR/managed/${opt[--name]:-}
+
+STATE_QUERY="join('|', [instanceView.executionState || 'none', provisioningState || 'none'])"
+VM_QUERY="join('|', [location, instanceView.statuses[?starts_with(code, 'PowerState/')].code | [0] || 'unknown'])"
+
+verb=${command##* }
+if [ "$verb" = show ]; then
+  verb=result
+  [ "${opt[--query]:-}" != "$STATE_QUERY" ] || verb=look
+fi
+n=$(($(cat "$STUB_DIR/n_$verb" 2>/dev/null || echo 0) + 1))
+echo "$n" >"$STUB_DIR/n_$verb"
+trouble() {
+  local f
+  if [ -e "$STUB_DIR/signal_$verb" ]; then
+    kill "-$(cat "$STUB_DIR/signal_$verb")" "$(cat "$STUB_DIR/script.pid")"
+    rm "$STUB_DIR/signal_$verb"
+  fi
+  for f in "$STUB_DIR/fail_$verb" "$STUB_DIR/fail_${verb}_$n"; do
+    if [ -e "$f" ]; then
+      cat "$f" >&2
+      exit 1
+    fi
+  done
+}
+
+# As azure/cli/core/commands/__init__.py does: line ends at the end go, and the
+# name of a file that is not there stays as text.
+content() {
+  local path=${1#@}
+  [ "$path" != "$1" ] || refuse 'a value on the command line'
+  [ -f "$path" ] || refuse "az would send the text $1"
+  [ "$(stat -c %a "$path")" = 600 ] || refuse "others can read $path"
+  [ "$(stat -c %a "$(dirname "$path")")" = 700 ] || refuse "others can open the directory of $path"
+  cat "$path"
+}
+
+case $command in
+  'vm get-instance-view')
+    trouble
+    [ "${opt[--query]}" = "$VM_QUERY" ] || refuse 'another query than the one that was tried'
+    printf 'westeurope|%s\n' "$(cat "$STUB_DIR/power" 2>/dev/null || echo PowerState/running)"
+    ;;
+  'vm run-command create')
+    [ "${opt[--location]:-}" = westeurope ] || refuse 'location'
+    [ "${opt[--async-execution]:-}${opt[--no-wait]:-}" = trueyes ] || refuse 'this would wait for the script'
+    [ "${opt[--output]:-}" = none ] || refuse 'output'
+    [ ! -e "$managed" ] || refuse 'the name is in use'
+    [ ! -e "$STUB_DIR/lost_create" ] || trouble
+    mkdir -p "$managed" "$STUB_DIR/vmtmp"
+    content "${opt[--script]}" >"$STUB_DIR/sent.sh" || exit 2
+    given=()
+    for p in ${parameters[@]+"${parameters[@]}"}; do
+      value=$(content "${p#*=}") || exit 2
+      # The handler on the VM leaves an empty parameter out.
+      [ -z "$value" ] || given+=("${p%%=*}=$value")
+    done
+    if [ -e "$STUB_DIR/vm.env" ]; then mapfile -t -O "${#given[@]}" given <"$STUB_DIR/vm.env"; fi
+    env -i PATH="$STUBS/vm:/usr/local/bin:/usr/bin:/bin" STUB_DIR="$STUB_DIR" TMPDIR="$STUB_DIR/vmtmp" \
+      ORIGIN="$ORIGIN" ${given[@]+"${given[@]}"} \
+      bash "$STUB_DIR/sent.sh" >"$managed/output" 2>"$managed/error" </dev/null
+    echo $? >"$STUB_DIR/wrapper.rc"
+    [ ! -e "$STUB_DIR/vm.stdout" ] || cp "$STUB_DIR/vm.stdout" "$managed/output"
+    trouble
+    ;;
+  'vm run-command show')
+    trouble
+    [ -d "$managed" ] || refuse "(ResourceNotFound) The Resource 'runCommands/${opt[--name]}' was not found."
+    [ -n "${opt[--instance-view]:-}" ] || refuse 'there is no result without --instance-view'
+    case ${opt[--query]} in
+      "$STATE_QUERY")
+        for d in "$TMPDIR"/*/parameters; do
+          [ ! -e "$d" ] || echo "the values are still in $d" >>"$STUB_DIR/wrong"
+        done
+        line=
+        [ ! -e "$STUB_DIR/states" ] || line=$(sed -n "${n}p" "$STUB_DIR/states")
+        [ -n "$line" ] || line=$(tail -n 1 "$STUB_DIR/states" 2>/dev/null)
+        echo "${line:-Succeeded|Succeeded}" | tee "$STUB_DIR/last_state"
+        ;;
+      "instanceView.output || ''")
+        late=$(cat "$STUB_DIR/late_output" 2>/dev/null || echo 0)
+        if [ "$late" -gt 0 ]; then
+          echo $((late - 1)) >"$STUB_DIR/late_output"
+        else
+          cat "$managed/output"
+        fi
+        echo
+        ;;
+      "instanceView.error || ''")
+        cat "$managed/error"
+        echo
+        ;;
+      *) refuse 'another query than the one that was tried' ;;
+    esac
+    ;;
+  'vm run-command delete')
+    [ -n "${opt[--yes]:-}" ] || refuse 'no terminal to confirm on'
+    trouble
+    case $(cat "$STUB_DIR/last_state" 2>/dev/null) in
+      Running* | Pending*) echo "deleted while it ran" >>"$STUB_DIR/wrong" ;;
+    esac
+    rm -r "${managed:?}"
+    ;;
+  *) refuse "'$command' is misspelled or not recognized" ;;
+esac
