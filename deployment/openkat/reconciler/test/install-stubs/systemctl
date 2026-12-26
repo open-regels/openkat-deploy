@@ -1,0 +1,26 @@
+#!/bin/sh
+# Test stub for `systemctl`, used by install.bats: logs the call to $STUB_DIR/calls.log,
+# with "(hold)" when the hold file is there by then. `is-enabled` answers as
+# systemd does: an error for a unit that is not installed, else enabled after an
+# `enable` ($STUB_DIR/enabled_<unit>) and disabled without.
+hold=""
+[ ! -e "$OKAT_PREFIX/opt/openkat/hold" ] || hold=" (hold)"
+printf 'systemctl %s%s\n' "$*" "$hold" >>"$STUB_DIR/calls.log"
+case $1 in
+is-enabled)
+  if [ ! -e "$OKAT_PREFIX/etc/systemd/system/$2" ]; then
+    echo "Failed to get unit file state for $2: No such file or directory" >&2
+    exit 1
+  fi
+  if [ ! -e "$STUB_DIR/enabled_$2" ]; then
+    echo disabled
+    exit 1
+  fi
+  echo enabled
+  ;;
+enable)
+  for u in "$@"; do
+    case $u in *.timer) touch "$STUB_DIR/enabled_$u" ;; esac
+  done
+  ;;
+esac
