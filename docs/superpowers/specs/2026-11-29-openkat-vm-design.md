@@ -98,8 +98,8 @@ The product owner chose approach 1 on 25 December 2026.
 - Port 80 open to everyone, answering only Let's Encrypt's HTTP challenge. No DNS-based
   certificate challenge: that would put a key for the shared zone on the VM.
 - **Scan scope starts with the primary IOU components only:** TTL editor, Linked Data
-  Explorer, RONL Business API, CPRMV and the Norm Editor. Their hosts are confirmed and
-  listed during the build (6.9). Nothing outside `open-regels.nl` and `open-rules.eu`;
+  Explorer, RONL Business API and the Norm Editor; CPRMV was left out on 26 December 2026.
+  Their hosts are confirmed and listed during the build (6.9). Nothing outside `open-regels.nl` and `open-rules.eu`;
   hosts at other providers and third-party services are out for now.
 
 ## 6. Design
@@ -364,25 +364,27 @@ zone's name servers with their addresses and zone, which can be a third party's.
 at L2 also gives **its address** L2, and the port scans work on the address, which
 Static Web Apps, App Service and the Application Gateways share with other sites.
 Therefore, until the product owner decides otherwise in a pull request: L1 for hosts on
-a shared address, and at most L2 for the CPRMV VMs. L1 looks things up in DNS and public
+a shared address, and at most L2 for a VM. L1 looks things up in DNS and public
 registers, so the shared hosts are examined less deeply than was intended. One L1 plugin
 contacts its target: `adr-validator` requests the URL of a `RESTAPI` object, which gets
 no level from a host.
 
 **The first scope is the primary IOU components**, decided by the product owner on
 25 December 2026. Their hosts are confirmed and listed during the build: for each, the
-builder checks the record in the DNS zone and that it runs in Platform Regelbeheer 2025 -
-C1427, and the product owner confirms the list before any host gets a clearance level.
+builder checks the record in the DNS zone and that it runs in one of our own subscriptions,
+Platform Regelbeheer 2025 - C1427 or PDR - C1380, and the product owner confirms the list
+before any host gets a clearance level. All 16 were confirmed on 26 December 2026. They do
+not have to move to C1427 first: OpenKAT scans by host name, over the internet.
 
 | Component | Candidate hosts (from the DNS zones, 29 November 2026) |
 |---|---|
 | TTL editor | `cpsv-editor`, `acc.cpsv-editor`, `ttl`, `cpsv`, `acc.cpsv` (Static Web Apps) |
 | Linked Data Explorer | `linkeddata`, `acc.linkeddata` (Static Web Apps); `backend.linkeddata`, `acc.backend.linkeddata` (App Service) |
 | RONL Business API | `mijn`, `acc.mijn` (Static Web Apps); `api`, `acc.api` (App Service) |
-| CPRMV | `cprmv`, `acc.cprmv`, `cprmv.open-rules.eu` (VMs) |
+| CPRMV | none for the first deployment, decided by the product owner on 26 December 2026. Left out: `cprmv`, `acc.cprmv`, and `cprmv.open-rules.eu`, which has the same address as `cprmv` |
 | Norm Editor | in its own zone `norm-editor.open-regels.nl` (resource group `regels-general-rg`): the apex and `www` (Application Gateway `regels-appgw-pip` in `regels-production-rg`), `acc` (the one in `regels-acceptance-rg`), 25 December 2026. The gateways may front other sites, so the Norm Editor stays at L1. |
 
-Everything else — the other IOU hosts in the subscription, hosts at other providers,
+Everything else — the other IOU hosts in those subscriptions, hosts at other providers,
 third-party services such as TriplyDB — is out of scope until a pull request to
 `SCOPE.md` adds it.
 

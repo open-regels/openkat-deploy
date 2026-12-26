@@ -12,37 +12,37 @@ see [below](#a-level-spreads-read-this-before-you-give-one).
 - Enter each host in OpenKAT as a `Hostname`, never as an address.
 - Nothing outside `open-regels.nl` and `open-rules.eu`.
 
-The scope is the primary IOU components: TTL editor, Linked Data Explorer, RONL Business API,
-CPRMV and Norm Editor. These are the candidates, from the DNS zones on 29 November and
-25 December 2026.
+The scope is these primary IOU components: TTL editor, Linked Data Explorer, RONL Business API
+and Norm Editor. The hosts come from the DNS zones on 29 November and 25 December 2026.
+
+On 26 December 2026 the product owner confirmed all of them. The hosts of the Norm Editor run in
+the subscription Platform Regelbeheer 2025 - C1427, the others in PDR - C1380. Both are ours, and
+each host was looked up there on that day.
 
 | Component | Host | Runs on | Confirmed |
 | --- | --- | --- | --- |
-| TTL editor | `cpsv-editor.open-regels.nl` | Static Web App | |
-| TTL editor | `acc.cpsv-editor.open-regels.nl` | Static Web App | |
-| TTL editor | `ttl.open-regels.nl` | Static Web App | |
-| TTL editor | `cpsv.open-regels.nl` | Static Web App | |
-| TTL editor | `acc.cpsv.open-regels.nl` | Static Web App | |
-| Linked Data Explorer | `linkeddata.open-regels.nl` | Static Web App | |
-| Linked Data Explorer | `acc.linkeddata.open-regels.nl` | Static Web App | |
-| Linked Data Explorer | `backend.linkeddata.open-regels.nl` | App Service | |
-| Linked Data Explorer | `acc.backend.linkeddata.open-regels.nl` | App Service | |
-| RONL Business API | `mijn.open-regels.nl` | Static Web App | |
-| RONL Business API | `acc.mijn.open-regels.nl` | Static Web App | |
-| RONL Business API | `api.open-regels.nl` | App Service | |
-| RONL Business API | `acc.api.open-regels.nl` | App Service | |
-| CPRMV | `cprmv.open-regels.nl` | VM | |
-| CPRMV | `acc.cprmv.open-regels.nl` | VM | |
-| CPRMV | `cprmv.open-rules.eu` | VM | |
-| Norm Editor | `norm-editor.open-regels.nl` | Application Gateway | |
-| Norm Editor | `www.norm-editor.open-regels.nl` | Application Gateway | |
-| Norm Editor | `acc.norm-editor.open-regels.nl` | Application Gateway | |
+| TTL editor | `cpsv-editor.open-regels.nl` | Static Web App | 2026-12-26 |
+| TTL editor | `acc.cpsv-editor.open-regels.nl` | Static Web App | 2026-12-26 |
+| TTL editor | `ttl.open-regels.nl` | Static Web App | 2026-12-26 |
+| TTL editor | `cpsv.open-regels.nl` | Static Web App | 2026-12-26 |
+| TTL editor | `acc.cpsv.open-regels.nl` | Static Web App | 2026-12-26 |
+| Linked Data Explorer | `linkeddata.open-regels.nl` | Static Web App | 2026-12-26 |
+| Linked Data Explorer | `acc.linkeddata.open-regels.nl` | Static Web App | 2026-12-26 |
+| Linked Data Explorer | `backend.linkeddata.open-regels.nl` | App Service | 2026-12-26 |
+| Linked Data Explorer | `acc.backend.linkeddata.open-regels.nl` | App Service | 2026-12-26 |
+| RONL Business API | `mijn.open-regels.nl` | Static Web App | 2026-12-26 |
+| RONL Business API | `acc.mijn.open-regels.nl` | Static Web App | 2026-12-26 |
+| RONL Business API | `api.open-regels.nl` | App Service | 2026-12-26 |
+| RONL Business API | `acc.api.open-regels.nl` | App Service | 2026-12-26 |
+| Norm Editor | `norm-editor.open-regels.nl` | Application Gateway | 2026-12-26 |
+| Norm Editor | `www.norm-editor.open-regels.nl` | Application Gateway | 2026-12-26 |
+| Norm Editor | `acc.norm-editor.open-regels.nl` | Application Gateway | 2026-12-26 |
 
 ## Before you confirm a host
 
 1. The host is still in the DNS zone and belongs to the component in the table.
-2. What it points to runs in our own subscription, Platform Regelbeheer 2025 - C1427. A name
-   that points to somebody else's service stays out.
+2. What it points to runs in one of our own subscriptions, Platform Regelbeheer 2025 - C1427 or
+   PDR - C1380. A name that points to somebody else's service stays out.
 3. You accept that it is scanned, also when it is a production host.
 
 ## A level spreads: read this before you give one
@@ -83,6 +83,12 @@ After each change, look in OpenKAT under **Objects** at the addresses (`IPAddres
 `IPAddressV6`) that have level 2 or higher. Only the addresses of our VMs may be there.
 
 ## Not in scope
+
+**CPRMV**, by decision of the product owner for the first deployment (26 December 2026):
+`cprmv.open-regels.nl` and `acc.cprmv.open-regels.nl`. `cprmv.open-rules.eu` is left out with
+them, because it has the same address as `cprmv.open-regels.nl`: a scan of one is a scan of both.
+Do not enter them in OpenKAT. When OpenKAT finds them by itself, they can still get L1, as
+described above.
 
 Everything else: the other IOU hosts, hosts at other providers, and services of others such as
 TriplyDB. A pull request to this file can add a host of our own.
