@@ -235,7 +235,7 @@ Pull request: **A** Tasks 0 to 11 (this repository, before go-live). Task 13 is 
 - `allow-my-ip.sh <address>`: env `SUBSCRIPTION`; updates `allow-https` and `allow-ssh-admin` to that source.
 - `cutover-dns.sh`: env `SUBSCRIPTION`; creates the A record `openkat` in `open-regels.nl` (`RG_PlatformRegelbeheer2025`), TTL 300, to `pip-openkat`'s address; refuses when a record exists with another address; prints old and new.
 
-- [ ] **Step 1: Write the failing tests** (`az` stub logging argv): `"--render needs no Azure and leaves no placeholder"`, `"the rendered cloud-init is under 45000 bytes"`, `"the rendered cloud-init contains no secret placeholder and the reconciler byte for byte"`, `"provision.sh refuses without SUBSCRIPTION or ADMIN_SOURCE"`, `"443 and 22 take ADMIN_SOURCE, 80 takes *"`, `"a second run creates nothing"`, `"cutover-dns.sh refuses a record with another address"`.
+- [ ] **Step 1: Write the failing tests** (`az` stub logging argv): `"--render needs no Azure and leaves no placeholder"`, `"the rendered cloud-init is under 60000 bytes"`, `"the rendered cloud-init contains no secret placeholder and the reconciler byte for byte"`, `"provision.sh refuses without SUBSCRIPTION or ADMIN_SOURCE"`, `"443 and 22 take ADMIN_SOURCE, 80 takes *"`, `"a second run creates nothing"`, `"cutover-dns.sh refuses a record with another address"`.
 - [ ] **Step 2: Run** `bats deployment/openkat/test/provision.bats`. Expected: fail.
 - [ ] **Step 3: Implement** the four scripts.
 - [ ] **Step 4: Run** tests, shellcheck, and `cloud-init schema --config-file <rendered>` if `cloud-init` is installed (else say it was skipped). Expected: pass.

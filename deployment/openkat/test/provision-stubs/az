@@ -1,0 +1,222 @@
+#!/bin/bash
+# Test stub for `az`, used by provision.bats. Nothing reaches Azure. It keeps what
+# was made as JSON files in $STUB_DIR/azure, answers `show` and `list` from them in
+# the form of the real az (2.94.1), and refuses what az would refuse: an unknown
+# command, option or subscription, and a resource that needs another one first. A
+# resource that is not there gives exit code 3, as in azure/cli/core/util.py.
+#
+# Every call goes to $STUB_DIR/argv.log, one line, each argument quoted; the calls
+# that write also to writes.log. Driven by files in $STUB_DIR:
+#   fail_<command>   that command (its words joined with _) prints this file on
+#                    stderr and exits 1, or with the code in rc_<command>
+#   ignore_<command> that command does nothing, and says it went well
+# For `network nsg rule` commands the name of the rule can follow: fail_..._update.allow-https
+# shellcheck disable=SC2016,SC2015,SC2129
+A=$STUB_DIR/azure
+mkdir -p "$A"
+printf 'az' >>"$STUB_DIR/argv.log"
+printf ' %q' "$@" >>"$STUB_DIR/argv.log"
+echo >>"$STUB_DIR/argv.log"
+refuse() {
+  echo "ERROR: $*" >&2
+  exit 2
+}
+not_found() {
+  echo "ERROR: ($1) The Resource '$2' under resource group '${o[--resource-group]:-}' was not found." >&2
+  exit 3
+}
+
+command=
+while [ $# -gt 0 ]; do
+  case $1 in --*) break ;; esac
+  command+="${command:+ }$1"
+  shift
+done
+case $command in
+  'account show') allowed='' ;;
+  'group show') allowed='--name' ;;
+  'group create') allowed='--name --location --tags' ;;
+  'network nsg show' | 'network vnet show' | 'network public-ip show' | 'disk show' | 'vm show' | 'backup vault show' | 'network nic show') allowed='--resource-group --name' ;;
+  'network nsg create' | 'backup vault create') allowed='--resource-group --name --location' ;;
+  'network nsg rule list') allowed='--resource-group --nsg-name' ;;
+  'network nsg rule create') allowed='--resource-group --nsg-name --name --priority --direction --access --protocol --source-address-prefixes --source-port-ranges --destination-address-prefixes --destination-port-ranges' ;;
+  'network nsg rule update') allowed='--resource-group --nsg-name --name --source-address-prefixes' ;;
+  'network vnet create') allowed='--resource-group --name --location --address-prefixes --subnet-name --subnet-prefixes --network-security-group' ;;
+  'network public-ip create') allowed='--resource-group --name --location --sku --allocation-method --version' ;;
+  'disk create') allowed='--resource-group --name --location --size-gb --sku' ;;
+  'vm create') allowed='--resource-group --name --location --size --image --admin-username --authentication-type --ssh-key-values --ssh-key-type --custom-data --tags --nsg --subnet --public-ip-address --storage-sku --attach-data-disks --data-disk-delete-option' ;;
+  'backup policy show') allowed='--resource-group --vault-name --name' ;;
+  'backup protection check-vm') allowed='--resource-group --vm' ;;
+  'backup protection enable-for-vm') allowed='--resource-group --vault-name --vm --policy-name' ;;
+  'network dns record-set list') allowed='--resource-group --zone-name' ;;
+  'network dns record-set a add-record') allowed='--resource-group --zone-name --record-set-name --ipv4-address --ttl --if-none-match' ;;
+  *) refuse "'$command' is misspelled or not recognized by the system." ;;
+esac
+declare -A o=()
+while [ $# -gt 0 ]; do
+  case " $allowed --subscription --output " in *" $1 "*) ;; *) refuse "unrecognized arguments: $1" ;; esac
+  [ -z "${o[$1]+x}" ] || refuse "twice: $1"
+  if [ "$1" = --if-none-match ]; then
+    o[$1]=yes
+    shift
+    continue
+  fi
+  [ $# -ge 2 ] || refuse "expected at least one argument: $1"
+  # Only --nsg has a meaning when it is empty: none.
+  case $1=$2 in --nsg=) ;; *=--* | *=) refuse "expected at least one argument: $1" ;; esac
+  o[$1]=$2
+  shift 2
+done
+for name in $allowed; do
+  [ -n "${o[$name]+x}" ] || refuse "the following arguments are required: $name"
+done
+[ "${o[--subscription]:-}" = "$TEST_SUBSCRIPTION" ] || refuse "Subscription '${o[--subscription]:-}' not found."
+[ -n "${o[--output]:-}" ] || refuse 'the output depends on the configuration of the user'
+
+case $command in *create | *update | *add-record | *enable-for-vm)
+  echo "$command ${o[--name]:-${o[--vm]:-${o[--record-set-name]:-}}}" >>"$STUB_DIR/writes.log" ;;
+esac
+key=${command// /_}
+for f in "$key" "$key.${o[--name]:-}"; do
+  if [ -e "$STUB_DIR/fail_$f" ]; then
+    cat "$STUB_DIR/fail_$f" >&2
+    exit "$(cat "$STUB_DIR/rc_$f" 2>/dev/null || echo 1)"
+  fi
+  [ ! -e "$STUB_DIR/ignore_$f" ] || exit 0
+done
+
+rg=${o[--resource-group]:-}
+G=$A/${rg:-none}
+case $command in
+  account* | group* | 'network dns'*) ;;
+  *) [ -d "$G" ] || {
+    echo "ERROR: (ResourceGroupNotFound) Resource group '$rg' could not be found." >&2
+    exit 3
+  } ;;
+esac
+id() { echo "/subscriptions/00000000-1111-2222-3333-444444444444/resourceGroups/$rg/providers/$1/$2"; }
+name=${o[--name]:-}
+new() { # new KIND JQ-ARGS...: writes the resource, and shows it as az does
+  mkdir -p "$G/$1"
+  local file=$G/$1/$name.json
+  shift
+  [ ! -e "$file" ] || echo "overwritten: $command $name" >>"$STUB_DIR/wrong"
+  jq -n --arg name "$name" "$@" >"$file" || refuse 'the stub'
+}
+show() { # show KIND TYPE
+  [ -e "$G/$1/$name.json" ] || not_found ResourceNotFound "$2/$name"
+  cat "$G/$1/$name.json"
+}
+
+case $command in
+  'account show') jq -n --arg s "$(cat "$STUB_DIR/subscription_state" 2>/dev/null || echo Enabled)" '{name: "Fake Subscription", state: $s, id: "00000000-1111-2222-3333-444444444444"}' ;;
+  'group show')
+    [ -e "$A/$name/group.json" ] || {
+      echo "ERROR: (ResourceGroupNotFound) Resource group '$name' could not be found." >&2
+      exit 3
+    }
+    cat "$A/$name/group.json"
+    ;;
+  'group create')
+    mkdir "$A/$name" || refuse 'the group exists'
+    jq -n --arg n "$name" --arg t "${o[--tags]}" '{name: $n, tags: {($t | split("=")[0]): ($t | split("=")[1])}}' >"$A/$name/group.json"
+    ;;
+  'network nsg create') new nsg --arg id "$(id Microsoft.Network/networkSecurityGroups "$name")" '{name: $name, id: $id}' && echo '[]' >"$G/rules.json" ;;
+  'network nsg show') show nsg Microsoft.Network/networkSecurityGroups ;;
+  'network nsg rule list')
+    [ -e "$G/nsg/${o[--nsg-name]}.json" ] || not_found ResourceNotFound "Microsoft.Network/networkSecurityGroups/${o[--nsg-name]}"
+    cat "$G/rules.json"
+    ;;
+  'network nsg rule create')
+    [ -e "$G/nsg/${o[--nsg-name]}.json" ] || not_found ParentResourceNotFound nsg
+    # A single value goes to the singular property, as _handle_plural_or_singular does.
+    jq --arg n "$name" --arg p "${o[--priority]}" --arg s "${o[--source-address-prefixes]}" --arg d "${o[--destination-port-ranges]}" \
+      --arg dir "${o[--direction]}" --arg acc "${o[--access]}" --arg proto "${o[--protocol]}" --arg da "${o[--destination-address-prefixes]}" \
+      'if any(.[]; .name == $n or .priority == ($p | tonumber)) then error("rule exists") else . + [{name: $n, priority: ($p | tonumber), direction: $dir, access: $acc, protocol: $proto,
+        sourceAddressPrefix: $s, sourceAddressPrefixes: [], sourcePortRange: "*", destinationPortRange: $d, destinationPortRanges: [], destinationAddressPrefix: $da, destinationAddressPrefixes: []}] end' \
+      "$G/rules.json" >"$G/rules.new" && mv "$G/rules.new" "$G/rules.json" || refuse 'the rule'
+    ;;
+  'network nsg rule update')
+    jq --arg n "$name" --arg s "${o[--source-address-prefixes]}" 'map(if .name == $n then .sourceAddressPrefix = $s | .sourceAddressPrefixes = [] else . end)' \
+      "$G/rules.json" >"$G/rules.new" && mv "$G/rules.new" "$G/rules.json"
+    ;;
+  'network vnet create')
+    [ -e "$G/nsg/${o[--network-security-group]}.json" ] || refuse 'no such NSG'
+    new vnet --arg a "${o[--address-prefixes]}" --arg s "${o[--subnet-name]}" --arg sp "${o[--subnet-prefixes]}" --arg nsg "$(id Microsoft.Network/networkSecurityGroups "${o[--network-security-group]}")" \
+      --arg id "$(id Microsoft.Network/virtualNetworks "$name")" \
+      '{name: $name, addressSpace: {addressPrefixes: [$a]}, subnets: [{name: $s, id: ($id + "/subnets/" + $s), addressPrefix: $sp, networkSecurityGroup: {id: $nsg}}]}'
+    ;;
+  'network vnet show') show vnet Microsoft.Network/virtualNetworks ;;
+  'network public-ip create')
+    new ip --arg sku "${o[--sku]}" --arg al "${o[--allocation-method]}" --arg v "${o[--version]}" --arg id "$(id Microsoft.Network/publicIPAddresses "$name")" \
+      '{name: $name, id: $id, sku: {name: $sku}, publicIPAllocationMethod: $al, publicIPAddressVersion: $v, ipAddress: "203.0.113.77"}'
+    ;;
+  'network public-ip show') show ip Microsoft.Network/publicIPAddresses ;;
+  'disk create')
+    new disk --arg g "${o[--size-gb]}" --arg sku "${o[--sku]}" --arg id "$(id Microsoft.Compute/disks "$name")" \
+      '{name: $name, id: $id, diskSizeGB: ($g | tonumber), sku: {name: $sku}, managedBy: null}'
+    ;;
+  'disk show') show disk Microsoft.Compute/disks ;;
+  'vm create')
+    # check_existence (vm/_vm_utils.py) takes every HTTP error for "it is not there".
+    # az then makes a new NSG, open to all on 22, over the one that is there; and a
+    # subnet without an NSG, or a public IP, when it got a name. With an id it stops.
+    [ -z "${o[--nsg]}" ] || refuse 'az could replace this NSG by one that is open to all'
+    case ${o[--subnet]} in /subscriptions/*/subnets/*) ;; *) refuse 'az could make this subnet again, without an NSG' ;; esac
+    case ${o[--public-ip-address]} in /subscriptions/*/publicIPAddresses/*) ;; *) refuse 'az could make this public IP again' ;; esac
+    jq -e --arg s "${o[--subnet]}" 'any(.subnets[]; .id == $s)' "$G"/vnet/*.json >/dev/null || refuse 'no such subnet'
+    ipf=$G/ip/${o[--public-ip-address]##*/}.json
+    [ -e "$ipf" ] || refuse 'no such public IP'
+    [ -e "$G/disk/${o[--attach-data-disks]}.json" ] || refuse 'no such disk'
+    # What the world can reach at the moment that the address gets a machine.
+    cp "$G/rules.json" "$STUB_DIR/rules_at_vm_create.json"
+    cat "$G"/vnet/*.json >"$STUB_DIR/vnet_at_vm_create.json"
+    case ${o[--ssh-key-values]} in ssh-*) ;; *) refuse 'An RSA key file or key value must be supplied' ;; esac
+    [ -f "${o[--custom-data]}" ] || refuse 'az would take the path itself as the custom data'
+    cp "${o[--custom-data]}" "$STUB_DIR/custom-data"
+    did=$(jq -r .id "$G/disk/${o[--attach-data-disks]}.json")
+    vid=$(id Microsoft.Compute/virtualMachines "$name")
+    nid=$(id Microsoft.Network/networkInterfaces "${name}VMNic")
+    mkdir -p "$G/nic"
+    jq -n --arg s "${o[--subnet]}" --arg p "${o[--public-ip-address]}" \
+      '{networkSecurityGroup: null, ipConfigurations: [{subnet: {id: $s}, publicIPAddress: {id: $p}}]}' >"$G/nic/${name}VMNic.json"
+    new vm --arg nid "$nid" --arg s "${o[--size]}" --arg t "${o[--tags]}" --arg did "$did" --arg del "${o[--data-disk-delete-option]}" --arg id "$vid" \
+      --argjson nopw "$([ "${o[--authentication-type]}" = ssh ] && echo true || echo false)" \
+      '{name: $name, id: $id, provisioningState: "Succeeded", hardwareProfile: {vmSize: $s}, tags: {($t | split("=")[0]): ($t | split("=")[1])},
+        networkProfile: {networkInterfaces: [{id: $nid}]}, osProfile: {linuxConfiguration: {disablePasswordAuthentication: $nopw}},
+        storageProfile: {dataDisks: [{lun: 0, deleteOption: $del, managedDisk: {id: $did}}]}}'
+    f=$G/disk/${o[--attach-data-disks]}.json
+    jq --arg v "$vid" '.managedBy = $v' "$f" >"$f.new" && mv "$f.new" "$f"
+    f=$ipf
+    jq '.ipConfiguration = {id: "nic"}' "$f" >"$f.new" && mv "$f.new" "$f"
+    ;;
+  'network nic show') show nic Microsoft.Network/networkInterfaces ;;
+  'vm show') show vm Microsoft.Compute/virtualMachines ;;
+  'backup vault create') new vault '{name: $name}' ;;
+  'backup vault show') show vault Microsoft.RecoveryServices/vaults ;;
+  'backup policy show')
+    [ "$name" = DefaultPolicy ] || not_found ResourceNotFound policy
+    jq -n --arg d "$(cat "$STUB_DIR/retention" 2>/dev/null || echo 30)" \
+      '{name: "DefaultPolicy", properties: {retentionPolicy: {dailySchedule: {retentionDuration: {count: ($d | tonumber), durationType: "Days"}}}}}'
+    ;;
+  'backup protection check-vm')
+    [ -e "$G/vm/${o[--vm]}.json" ] || not_found ResourceNotFound vm
+    cat "$G/protected" 2>/dev/null || :
+    ;;
+  'backup protection enable-for-vm')
+    [ -e "$G/vm/${o[--vm]}.json" ] && [ -e "$G/vault/${o[--vault-name]}.json" ] || refuse 'vm or vault'
+    id Microsoft.RecoveryServices/vaults "${o[--vault-name]}" >"$G/protected"
+    ;;
+  'network dns record-set list')
+    [ "$rg ${o[--zone-name]}" = 'RG_PlatformRegelbeheer2025 open-regels.nl' ] || not_found ResourceNotFound zone
+    cat "$STUB_DIR/zone.json"
+    ;;
+  'network dns record-set a add-record')
+    jq --arg n "${o[--record-set-name]}" --arg a "${o[--ipv4-address]}" --arg t "${o[--ttl]}" \
+      'if any(.[]; .name == $n and (.type | endswith("/A"))) then error("PreconditionFailed") else . + [{name: $n, type: "Microsoft.Network/dnszones/A", TTL: ($t | tonumber), ARecords: [{ipv4Address: $a}]}] end' \
+      "$STUB_DIR/zone.json" >"$STUB_DIR/zone.new" && mv "$STUB_DIR/zone.new" "$STUB_DIR/zone.json" || {
+      echo "ERROR: (PreconditionFailed) The record set openkat exists already" >&2
+      exit 1
+    }
+    ;;
+esac

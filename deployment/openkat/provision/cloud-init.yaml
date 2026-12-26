@@ -1,0 +1,175 @@
+#cloud-config
+## A TEMPLATE. provision.sh puts in the archive with the reconciler, the back-up
+## and their units (@@BUNDLE_B64@@) and its checksum (@@BUNDLE_SHA256@@). Lines that
+## start with "## " are notes and are dropped from the render, which has to fit in
+## Azure's custom data. Look at a render, without Azure:
+##   bash provision.sh --render rendered.yaml
+##
+## Adapted from CPRMV's cloud-init.yaml. The order at the first boot (cloud.cfg of
+## Ubuntu 24.04): write_files, disk_setup, fs_setup, mounts, and in the last stage
+## runcmd. So the files below are there before the disk is, and may not go to it.
+#
+# First boot of the OpenKAT VM. Rendered by provision.sh from openkat-deploy.
+# It holds no secret: OpenKAT starts after the owner sent those and released the
+# hold (owner.sh). When something fails: sudo cloud-init status --long, and
+# /var/log/cloud-init-output.log.
+
+ssh_pwauth: false
+
+## The data disk, LUN 0. Nothing that has a file system is formatted, so a VM that
+## is made again gets the old disk with its data. `overwrite: false` alone does NOT
+## promise that. In cloud-init 26.2, cc_disk_setup.py:
+##   mkpart  leaves a disk alone that has a partition or a file system.
+##   mkfs    with `partition: none` always formats; with a number it formats when
+##           the label or the type differs from what is asked here; with `any` it
+##           takes the first ext4 it finds and skips, uses a partition only when
+##           that has no file system, and else does nothing.
+## Hence `any`. Do not change it to a number.
+disk_setup:
+  /dev/disk/azure/scsi1/lun0:
+    table_type: gpt
+    layout: true
+    overwrite: false
+fs_setup:
+  - device: /dev/disk/azure/scsi1/lun0
+    partition: any
+    filesystem: ext4
+    label: openkat-data
+    overwrite: false
+
+## `nofail` keeps SSH: without it a missing disk ends the boot in emergency mode,
+## where nobody can sign in. It does not let a service start on the OS disk: Docker
+## and containerd (the drop-ins below), the reconciler and the back-up (their units)
+## have RequiresMountsFor, which fails them when the mount failed.
+## The bind mounts have their source on the data disk only, so without that disk
+## they fail too. On a new disk the sources are not there yet: first-boot makes
+## them and mounts these two.
+## /var/lib/containerd: since Docker 29 a new installation keeps images and
+## container layers there, not under data-root. A mount moves it, and leaves
+## containerd's own config.toml as packaged: its format changes between versions.
+mounts:
+  - [/dev/disk/azure/scsi1/lun0-part1, /srv/openkat-data, ext4, "defaults,nofail", "0", "2"]
+  - [/srv/openkat-data/backups, /opt/openkat/backups, none, "bind,nofail", "0", "0"]
+  - [/srv/openkat-data/containerd, /var/lib/containerd, none, "bind,nofail", "0", "0"]
+
+write_files:
+  - path: /etc/docker/daemon.json
+    content: |
+      {"data-root": "/srv/openkat-data/docker"}
+  - path: /etc/systemd/system/docker.service.d/openkat-data.conf
+    content: |
+      # Not without the data disk: Docker would start empty, on the OS disk.
+      [Unit]
+      RequiresMountsFor=/srv/openkat-data /var/lib/containerd
+  - path: /etc/systemd/system/containerd.service.d/openkat-data.conf
+    content: |
+      # Not without the data disk: the images would go to the OS disk.
+      [Unit]
+      RequiresMountsFor=/var/lib/containerd
+## Ubuntu's image installs security updates every day between 06:00 and 07:00 UTC
+## (apt-daily-upgrade.timer) and does not reboot. That stays, now on purpose.
+## Docker's packages are not in Unattended-Upgrade::Allowed-Origins, so Docker is
+## not updated, nor restarted, by it.
+  - path: /etc/apt/apt.conf.d/60openkat
+    content: |
+      // Security updates install by themselves, but a reboot could cut off a back-up
+      // or an upgrade of OpenKAT. /var/run/reboot-required says that one is due: the
+      // owner does it, on hold and with no back-up busy.
+      Unattended-Upgrade::Automatic-Reboot "false";
+## needrestart runs after every apt and restarts what uses an old library. It leaves
+## Docker alone by itself, but not these.
+  - path: /etc/needrestart/conf.d/openkat.conf
+    content: |
+      # Never restarted after an update of a library: a back-up, a deploy or a
+      # container that starts would be cut off. They get the new one at the reboot.
+      $nrconf{override_rc}{qr(^containerd)} = 0;
+      $nrconf{override_rc}{qr(^openkat-)} = 0;
+  - path: /usr/local/src/openkat/files.tar.xz
+    encoding: b64
+    content: "@@BUNDLE_B64@@"
+  - path: /usr/local/sbin/openkat-first-boot
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      # Installs Docker, the reconciler and the back-up, once. cloud-init runs it at
+      # the first boot. When it stopped halfway, solve what it says and run it again:
+      #   sudo openkat-first-boot
+      set -eu
+      umask 022
+      export DEBIAN_FRONTEND=noninteractive
+      data=/srv/openkat-data
+      src=/usr/local/src/openkat
+      say() { echo "openkat-first-boot: $*"; }
+      die() {
+        say "$*" >&2
+        exit 1
+      }
+      [ "$(id -u)" -eq 0 ] || die "run as root: sudo openkat-first-boot"
+      if [ -e "$src/done" ]; then
+        say "this was done before; nothing changed"
+        exit 0
+      fi
+      # Also when a command fails by itself, which says nothing about what to do.
+      stopped() {
+        rc=$?
+        if [ "$rc" -ne 0 ]; then say "stopped halfway. Solve this, then run: sudo openkat-first-boot" >&2; fi
+        exit "$rc"
+      }
+      trap stopped EXIT
+      mountpoint -q "$data" || mount "$data" || :
+      mountpoint -q "$data" || die "the data disk is not mounted on $data. Nothing was installed."
+
+      # What was reviewed, whole.
+      echo "@@BUNDLE_SHA256@@  $src/files.tar.xz" | sha256sum -c - >/dev/null ||
+        die "$src/files.tar.xz is damaged. Nothing was installed."
+
+      # A disk of an earlier VM. Its data stays. Its containers are put aside before
+      # Docker is there: they would start at once, and scan, without the owner.
+      reused=
+      if [ -d "$data/docker" ]; then reused=yes; fi
+      if [ ! -x /usr/bin/dockerd ] && [ -n "$(ls -A "$data/docker/containers" 2>/dev/null)" ]; then
+        aside=$data/docker-containers-$(date -u +%Y%m%dT%H%M%SZ)
+        mv "$data/docker/containers" "$aside"
+        say "this data disk was used before: its containers were put aside in $aside; volumes and back-ups stay"
+      fi
+
+      [ -d "$data/backups" ] || install -d -m 0700 "$data/backups"
+      [ -d "$data/containerd" ] || install -d -m 0711 "$data/containerd"
+      for m in /opt/openkat/backups /var/lib/containerd; do
+        mountpoint -q "$m" || mount "$m" || :
+        mountpoint -q "$m" || die "$m is not mounted from the data disk. Docker was not installed."
+      done
+
+      # The first boot may hold the lock: Ubuntu's own updates.
+      apt_get() { apt-get -q -o DPkg::Lock::Timeout=600 -o Acquire::Retries=5 "$@"; }
+      apt_get update
+      apt_get install -y ca-certificates curl gnupg xz-utils
+
+      # Docker's signing key, checked against the fingerprint Docker publishes. The
+      # file may hold no other key: apt would trust that one too.
+      curl -fsSL --retry 5 --retry-all-errors https://download.docker.com/linux/ubuntu/gpg -o "$src/docker.asc"
+      keys=$(gpg --show-keys --with-colons "$src/docker.asc")
+      if ! echo "$keys" | grep -q '^fpr:::::::::9DC858229FC7DD38854AE2D88D81803C0EBFCD88:' ||
+        [ "$(echo "$keys" | grep -c '^pub:')" -ne 1 ]; then
+        die "the signing key of Docker is not the one that was expected. Docker was not installed."
+      fi
+      install -D -m 0644 "$src/docker.asc" /etc/apt/keyrings/docker.asc
+      printf '%s\n' 'Types: deb' 'URIs: https://download.docker.com/linux/ubuntu' 'Suites: noble' \
+        'Components: stable' 'Architectures: amd64' 'Signed-By: /etc/apt/keyrings/docker.asc' \
+        >/etc/apt/sources.list.d/docker.sources
+      apt_get update
+      apt_get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin git jq util-linux
+      systemctl daemon-reload
+      systemctl enable --now docker
+      [ "$(docker info --format '{{.DockerRootDir}}')" = "$data/docker" ] ||
+        die "Docker does not keep its data on the data disk. OpenKAT was not installed."
+
+      tar -xJf "$src/files.tar.xz" -C "$src" --no-same-owner
+      sh "$src/reconciler/install.sh"
+      # The user openkat may have another number than on the earlier VM.
+      if [ -n "$reused" ]; then chown -R openkat:openkat "$data/backups"; fi
+      : >"$src/done"
+      say "done"
+
+runcmd:
+  - [/usr/local/sbin/openkat-first-boot]

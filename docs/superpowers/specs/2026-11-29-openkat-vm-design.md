@@ -322,14 +322,23 @@ Created by `provision.sh` (adapted from CPRMV's, run by the product owner, idemp
 | Network security group | `nsg-openkat` | 80 from anywhere; 443 and 22 from `ADMIN_SOURCE` only |
 | Public IP | `pip-openkat` | Standard, static, IPv4. It is the address scans come from. |
 | VM | `vm-openkat` | `Standard_D4s_v5`, Ubuntu 24.04 LTS x86-64, SSH key only, tagged with its cloud-init hash |
-| Data disk | `disk-openkat-data` | 128 GB Premium SSD, mounted on `/var/lib/docker` and holding `/opt/openkat/backups` |
+| Data disk | `disk-openkat-data` | 128 GB Premium SSD, mounted on `/srv/openkat-data`: Docker's and containerd's data, and `/opt/openkat/backups` through a bind mount. A resource of its own, so it outlives the VM. |
 | Recovery Services vault | `rsv-openkat` | Azure Backup, daily, 30 days |
 
 cloud-init (CPRMV's, extended): formats and mounts the data disk **before** Docker is
 installed; installs Docker from Docker's repository after checking the key's fingerprint;
 creates the `openkat` user; writes the hold file ("waiting for secrets"); installs the
 reconciler, the back-up script and their units with `install.sh`; and enables both timers.
-It writes no secret.
+It writes no secret. The scripts and units travel in one compressed archive, checked by
+its sha256, because they are too large for the custom data one by one.
+
+A data disk that already holds a file system is never formatted. Without the data disk the
+VM can be reached over SSH, but Docker, the reconciler and the back-up do not start. The VM
+does not reboot or update Docker by itself, because that could cut off an upgrade or a
+back-up; the runbook has a monthly maintenance step.
+
+`provision.sh` shows what it will create and asks before it does. It deletes and replaces
+nothing: a second run creates what is missing and reports what differs.
 
 `allow-my-ip.sh` moves the 443 and 22 rules to the address given, so the product owner can
 work from another network. `cutover-dns.sh` creates the `openkat` A record (TTL 300) in
