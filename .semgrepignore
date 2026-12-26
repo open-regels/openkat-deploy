@@ -1,0 +1,9 @@
+# Design documents and implementation plans. Not application code.
+docs/
+
+# Stand-ins for docker, curl, az and others in the bats tests. They run in tests
+# only, never on the VM or with a real account.
+deployment/openkat/reconciler/test/stubs/
+deployment/openkat/reconciler/test/install-stubs/
+deployment/openkat/test/owner-stubs/
+deployment/openkat/test/provision-stubs/

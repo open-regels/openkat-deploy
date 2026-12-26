@@ -1,0 +1,35 @@
+[Unit]
+Description=Stop OpenKAT, back up its data, and start it again
+After=docker.service
+Wants=docker.service
+# Not before the data disk's mount is there: the back-ups would go to the OS disk.
+RequiresMountsFor=/opt/openkat/backups
+
+[Service]
+Type=oneshot
+User=openkat
+ExecStart=/usr/local/lib/openkat/backup.sh
+# The sum of the limits in backup.sh, in seconds. Each command gets 10 more before
+# it is killed, counted here.
+#   questions to docker before the stop: info, 3 volumes, ps, config   6 x 70 =  420
+#   removing the archive container, 4 times                            4 x 70 =  280
+#   stop: the services, PostgreSQL, and PostgreSQL once more at the end  3 x 310 = 930
+#   ps after each stop and at the end                                  3 x 70 =  210
+#   sync: state.json, the files                                        2 x 610 = 1220
+#   10 more for the dump and both archives, 70 more for each start               170
+#   sum of the fixed limits: 3230 s
+# and the settings: waiting for the lock 1800, PostgreSQL up 600, the dump 1200,
+# two archives 3600, everything up again 600. Together 11030 s, 184 min. The rest is
+# for deleting old back-ups and small file work, which have no limit.
+# Expected with little data: about a minute with OpenKAT stopped.
+TimeoutStartSec=210min
+# Told to stop (the limit above, a shutdown, `systemctl stop`), it starts what it
+# stopped. control-group, the default, set here so it stays: SIGTERM also reaches
+# the command the script waits for, so that starts at once; what is started then is
+# not signalled.
+KillMode=control-group
+# The command being ended 10, removing the archive container 70, `up` 130 (60 s to
+# come up, not the 600 above), PostgreSQL stopped again when it was not running
+# before 310, a look at what runs 70: together 590 s. If that is cut off too, the
+# reconciler's next run does it.
+TimeoutStopSec=600s

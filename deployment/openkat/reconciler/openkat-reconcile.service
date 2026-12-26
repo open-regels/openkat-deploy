@@ -1,0 +1,35 @@
+[Unit]
+Description=Reconcile OpenKAT with the main branch of openkat-deploy
+After=docker.service network-online.target
+Wants=docker.service network-online.target
+# Not before the data disk's mount is there: the back-ups would go to the OS disk.
+RequiresMountsFor=/opt/openkat/backups
+
+[Service]
+Type=oneshot
+User=openkat
+ExecStart=/usr/local/lib/openkat/reconcile.sh
+# The longest run that still ends, added up from the limits in reconcile.sh, in
+# seconds; a command with a limit gets 10 more before it is killed, counted here.
+# OpenKAT is down since an earlier run, the old release does not come back, and a
+# release with other images follows:
+#   the question whether the docker daemon answers, twice       2 x 70 =  140
+#   the old release: verify, `up --wait` (600), verify again             1914
+#     verify: 20 tries of 3 requests of 10 s, 3 s apart, is 657
+#   fetch                                                                 130
+#   snapshot: PostgreSQL up 600, the dump 1210, two archives 3620        5430
+#   the new release: up 600, verify 657. When the snapshot failed at its
+#   last step, the old one back instead: the same                        1257
+#   the last look, for an open site                                        30
+# Together 8901 s, 149 min. The pull of the images, the seed, the stops and other
+# questions to compose, and the sync have no limit: they get the other 31 min.
+TimeoutStartSec=180min
+# Told to stop (the limit above, a shutdown, `systemctl stop`), the script still
+# runs its exit trap, which looks at the site and stops an open one.
+# control-group, the default, set here so it stays: SIGTERM reaches the shell and
+# the command it waits for, so the trap starts at once. With `mixed` or `process`
+# only the shell would get it, which runs no trap before that command ends, up to
+# 30 minutes for an archive. What the trap starts is not signalled. SIGKILL
+# follows, for everything left, after TimeoutStopSec.
+KillMode=control-group
+TimeoutStopSec=300s

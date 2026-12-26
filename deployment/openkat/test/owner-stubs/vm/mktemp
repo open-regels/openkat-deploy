@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stands in for `mktemp` and `rm` on the "VM", used by owner.bats: logs its
+# arguments and its environment, then runs the real one.
+name=${0##*/}
+printf '%s %s\n' "$name" "$*" >>"$STUB_DIR/vm.argv"
+env >>"$STUB_DIR/vm.env.log"
+exec "/usr/bin/$name" "$@"

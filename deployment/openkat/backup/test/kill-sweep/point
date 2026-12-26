@@ -1,0 +1,81 @@
+#!/bin/sh
+# point <template> <n> <stopped>: one point of kill-sweep.bats. In a copy of
+# <template> (opt/ and stub/), kill backup.sh before the <n>th external command it
+# runs, run reconcile.sh once undisturbed, and check that every service is up but
+# those in <stopped> (names with a space between, or empty), which a person stopped,
+# and that no directory with a date is half a back-up. Then a back-up on the same
+# day must succeed, and the one of the night after must also clean up.
+# With <n> 0 nothing is killed, and the number of commands is printed.
+# Prints a line and fails when something is wrong. Needs $BACKUP, $RECONCILER,
+# $STUBS and $WRAPPER, the wrapper of the reconciler's kill sweep.
+set -eu
+template=$1
+n=$2
+stopped=$3
+dir=$template-$n
+rm -rf "$dir"
+cp -a "$template" "$dir"
+mkdir "$dir/bin" "$dir/kill"
+# Every external command of backup.sh; kill-sweep.bats checks that none is missing.
+for c in awk cat chmod cmp cut date df docker du flock grep head jq mkdir mktemp mv paste readlink rm sed sort sync tail timeout tr; do
+  ln -s "$WRAPPER" "$dir/bin/$c"
+done
+
+export STUB_DIR="$dir/stub" OKAT_ROOT="$dir/opt" OKAT_STATUS_FILE="$dir/www/status.json"
+export KILL_DIR="$dir/kill" KILL_AT="$n" REAL_PATH="$STUBS:$PATH"
+state=$OKAT_ROOT/state.json
+nightly=$OKAT_ROOT/backups/nightly
+# The docker stub keeps the path of the file that is up.
+echo "$STUB_DIR/up_compose" >"$STUB_DIR/last_compose"
+
+# names: what is in nightly/, on one line.
+names() { find "$nightly" -mindepth 1 -maxdepth 1 | sed 's|.*/||' | sort | paste -sd ' ' -; }
+fail() {
+  echo "point $n, before: $(cat "$KILL_DIR/killed" 2>/dev/null || echo nothing)"
+  echo "  $*"
+  echo "  state: $(jq -c '[.state, .nightly_busy, .last_nightly]' "$state"); nightly/: $(names)"
+  exit 1
+}
+# whole: every directory with a date holds six complete files.
+whole() {
+  for d in "$nightly"/[0-9]*; do
+    if ! grep -q 'dump complete' "$d/postgres.sql" || ! grep -q 'archive of xtdb-data' "$d/xtdb-data.tgz" ||
+      ! grep -q 'archive of bytes-data' "$d/bytes-data.tgz" || ! cmp -s "$d/.env" "$OKAT_ROOT/.env" ||
+      ! cmp -s "$d/compose.yml" "$OKAT_ROOT/current/compose.yml" ||
+      [ "releases/$(cat "$d/release")" != "$(readlink "$OKAT_ROOT/current")" ]; then
+      fail "$1: ${d##*/} is not a whole back-up"
+    fi
+  done
+}
+
+rc=0
+# shellcheck disable=SC2016 # for the inner sh, which becomes the script
+PATH="$dir/bin:$REAL_PATH" sh -c 'echo $$ >"$KILL_DIR/pid"; exec sh "$BACKUP"' >"$dir/log" 2>&1 || rc=$?
+if [ "$n" -eq 0 ]; then
+  [ "$rc" -eq 0 ] || fail "exit $rc: $(cat "$dir/log")"
+  cat "$KILL_DIR/count"
+  exit 0
+fi
+[ -e "$KILL_DIR/killed" ] && [ "$rc" -eq 137 ] || fail "the back-up was not killed: exit $rc"
+flock "$OKAT_ROOT/reconcile.lock" true # what the killed back-up started has ended
+whole "after the kill"
+[ -d "$nightly/2020-01-02" ] || fail "an older back-up is gone"
+
+PATH="$REAL_PATH" sh "$RECONCILER" >>"$dir/log" 2>&1 || fail "the reconciler failed: exit $?"
+down=$(find "$STUB_DIR" -name 'stopped_*' | sed 's/.*stopped_//' | sort | paste -sd ' ' -)
+[ "$down" = "$stopped" ] || fail "stopped after one run of the reconciler: ${down:-nothing}"
+jq -e '.nightly_busy == null' "$state" >/dev/null || fail "nightly_busy is still there"
+whole "after the reconciler"
+
+today=$(date -u +%Y-%m-%d)
+for next in "same day" "next night"; do
+  PATH="$REAL_PATH" sh "$BACKUP" >>"$dir/log" 2>&1 || fail "the back-up of the $next failed: exit $?"
+  whole "after the back-up of the $next"
+  jq -e '.last_nightly.result == "complete" and .last_nightly.error == null and .nightly_busy == null' "$state" >/dev/null ||
+    fail "the back-up of the $next is not recorded"
+  down=$(find "$STUB_DIR" -name 'stopped_*' | sed 's/.*stopped_//' | sort | paste -sd ' ' -)
+  [ "$down" = "$stopped" ] || fail "stopped after the back-up of the $next: ${down:-nothing}"
+  [ "$next" = "next night" ] || mv "$nightly/$today" "$nightly/2020-01-03"
+done
+[ "$(names)" = "2020-01-03 $today" ] || fail "not the two newest back-ups"
+rm -rf "$dir"

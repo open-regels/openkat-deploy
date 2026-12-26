@@ -1,0 +1,11 @@
+[Unit]
+Description=Back up OpenKAT every night at 03:00 UTC
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 UTC
+# A night that was missed is not made up for: OpenKAT would stop during the day.
+Persistent=false
+Unit=openkat-backup.service
+
+[Install]
+WantedBy=timers.target

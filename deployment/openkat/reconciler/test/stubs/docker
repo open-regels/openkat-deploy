@@ -1,0 +1,286 @@
+#!/bin/sh
+# Test stub for `docker`, used by reconcile.bats. Logs every call to
+# $STUB_DIR/calls.log and behaves as the files in $STUB_DIR say (see the
+# comment at the top of reconcile.bats).
+printf 'docker %s\n' "$*" >>"$STUB_DIR/calls.log"
+
+# services <compose file>: the services it defines; checked: those with a
+# health check. Not reconcile.sh's own reading: as Compose, this takes any
+# indentation and `<service>: {...}` too.
+services() {
+  sed 's/#.*//' "$1" | awk '
+    /^[^ ]/ { in_s = ($0 ~ /^services:[ ]*$/); n = 0; next }
+    in_s && /[^ ]/ {
+      match($0, /^ */)
+      if (!n) n = RLENGTH
+      if (RLENGTH == n) { s = $1; sub(":.*", "", s); print s }
+    }'
+}
+checked() {
+  sed 's/#.*//' "$1" | awk '
+    /^[^ ]/ { in_s = ($0 ~ /^services:[ ]*$/); n = 0; next }
+    in_s && /[^ ]/ {
+      match($0, /^ */)
+      if (!n) n = RLENGTH
+      if (RLENGTH == n) { s = $1; sub(":.*", "", s) }
+      else if ($1 == "healthcheck:") print s
+    }'
+}
+# state_of <service>: exited after a `stop`, until the next `up`.
+state_of() {
+  if [ -e "$STUB_DIR/stopped_$1" ]; then
+    echo exited
+  else
+    cat "$STUB_DIR/ps_state_$1_$(cat "$STUB_DIR/last_up")" 2>/dev/null ||
+      cat "$STUB_DIR/ps_state_$1" 2>/dev/null || echo running
+  fi
+}
+# present <service>: something is up, and the service has a container.
+present() {
+  [ -f "$STUB_DIR/last_up" ] && [ ! -e "$STUB_DIR/ps_missing_$1" ] &&
+    services "$(cat "$STUB_DIR/last_compose")" | grep -qxF "$1"
+}
+
+case $1 in
+info)
+  if [ -e "$STUB_DIR/daemon_down" ]; then
+    echo "Cannot connect to the Docker daemon" >&2
+    exit 1
+  fi
+  ;;
+inspect)
+  # docker inspect --format ... id-<service>...: a line for each, its image id,
+  # with the service in front when the format asks for the label.
+  for a in "$@"; do
+    c=${a#id-}
+    [ "$c" != "$a" ] || continue
+    [ ! -e "$STUB_DIR/inspect_misses_$c" ] || continue
+    case $* in
+    *com.docker.compose.service*) printf '%s sha256:image-of-%s\n' "$c" "$a" ;;
+    *) printf 'sha256:image-of-%s\n' "$a" ;;
+    esac
+  done
+  ;;
+image)
+  # docker image inspect --format ... sha256:image-of-id-<service>...: the repo
+  # digests of each. From image_digest_<service> if present, else the image pinned
+  # for that service in the compose.yml last brought up. One line per image, or
+  # per digest when the format joins them with a newline.
+  rc=0
+  for a in "$@"; do
+    c=${a#sha256:image-of-id-}
+    [ "$c" != "$a" ] || continue
+    if [ -e "$STUB_DIR/image_missing_$c" ]; then
+      echo "Error response from daemon: No such image: $a" >&2
+      rc=1
+      continue
+    fi
+    if [ -f "$STUB_DIR/image_digest_$c" ]; then
+      cat "$STUB_DIR/image_digest_$c"
+    elif [ -f "$STUB_DIR/last_compose" ]; then
+      sed 's/#.*//' "$(cat "$STUB_DIR/last_compose")" | awk -v svc="$c" '
+        /^[^ ]/ { in_s = ($0 ~ /^services:[ ]*$/) }
+        in_s && /^  [a-z0-9_-]+:[ ]*$/ { s = $1; sub(":", "", s) }
+        in_s && s == svc && /^    image:/ { print $2 }' |
+        sed 's/^\([^@]*\):[^:@/]*@/\1@/'
+    fi | case $* in
+    *'join .RepoDigests "\n"'*) cat ;;
+    *) paste -sd ' ' - ;;
+    esac
+  done
+  exit "$rc"
+  ;;
+volume)
+  # docker volume inspect openkat_<volume>
+  for a in "$@"; do v=${a#openkat_}; done
+  if [ "$2" = inspect ] && [ -e "$STUB_DIR/volume_missing_$v" ]; then
+    echo "Error response from daemon: get openkat_$v: no such volume" >&2
+    exit 1
+  fi
+  ;;
+run)
+  # docker run ... -v openkat_<volume>:/v:ro -v <dir>:/out <image> tar ...: an
+  # archive that names its volume.
+  vol=""
+  out=""
+  for a in "$@"; do
+    case $a in
+    openkat_*:/v:ro) vol=${a#openkat_} vol=${vol%:/v:ro} ;;
+    *:/out) out=${a%:/out} ;;
+    esac
+  done
+  [ ! -e "$STUB_DIR/tar_hangs_$vol" ] || exec /bin/sleep 20
+  if [ -e "$STUB_DIR/tar_fails_$vol" ]; then
+    echo "half" >"$out/$vol.tgz"
+    echo "tar: /out/$vol.tgz: Wrote only 4096 of 10240 bytes" >&2
+    exit 2
+  fi
+  : >"$out/$vol.tgz"
+  [ -e "$STUB_DIR/tar_empty_$vol" ] || echo "archive of $vol" >"$out/$vol.tgz"
+  ;;
+compose)
+  file=""
+  prev=""
+  for a in "$@"; do
+    [ "$prev" = -f ] && file=$a
+    prev=$a
+  done
+  rel=$(basename "$(dirname "$file")")
+  case " $* " in
+  *" config --services "*)
+    if [ -e "$STUB_DIR/config_fails" ]; then
+      echo "error while interpolating services.rocky.environment: required variable is missing a value" >&2
+      exit 1
+    fi
+    services "$file" | sort -r # Compose promises no order
+    ;;
+  *" exec "*)
+    # Only in a container that runs.
+    svc=$(printf '%s\n' "$*" | sed -n 's/.* exec -T \([a-z0-9_-]*\) .*/\1/p')
+    if ! present "$svc" || [ "$(state_of "$svc")" != running ]; then
+      echo "service \"$svc\" is not running" >&2
+      exit 1
+    fi
+    # docker compose ... exec -T postgres pg_dumpall ...: the dump goes to stdout.
+    case " $* " in
+    *" pg_dumpall "*)
+      [ ! -e "$STUB_DIR/pg_dumpall_hangs" ] || exec /bin/sleep 20
+      [ ! -e "$STUB_DIR/pg_dumpall_empty" ] || exit 0
+      printf -- '-- fake dump of every database\n'
+      if [ -e "$STUB_DIR/pg_dumpall_fails" ]; then
+        echo "pg_dumpall: error: connection to server failed" >&2
+        exit 1
+      fi
+      [ -e "$STUB_DIR/pg_dumpall_cut" ] ||
+        printf -- '--\n-- PostgreSQL database cluster dump complete\n--\n\n'
+      ;;
+    *" manage.py loaddata "*)
+      if [ -e "$STUB_DIR/seed_fails" ]; then
+        echo "CommandError: No fixture named 'OOI_database_seed' found." >&2
+        exit 1
+      fi
+      echo "Installed 29 object(s) from 1 fixture(s)"
+      ;;
+    *" print(__version__) "*)
+      # rocky_version, else the version in the tag of the image last brought up.
+      cat "$STUB_DIR/rocky_version" 2>/dev/null ||
+        sed -n 's/^    image: .*openkat-rocky:v*\([^@]*\)@.*/\1/p' "$(cat "$STUB_DIR/last_compose")" | head -n 1
+      ;;
+    esac
+    ;;
+  *" pull "*)
+    if [ -e "$STUB_DIR/pull_fails_$rel" ]; then
+      echo "Error response from daemon: Get https://docker.underdark.nl/v2/: net/http: TLS handshake timeout" >&2
+      exit 1
+    fi
+    ;;
+  *" up "*" --no-recreate "*)
+    # Only the services named at the end: PostgreSQL for a dump, or what a nightly
+    # back-up had stopped. The rest stays as it is.
+    named=$(printf '%s\n' "$*" | sed 's/.* --wait-timeout [0-9]* //')
+    if [ "$named" = postgres ] && [ -e "$STUB_DIR/pg_up_fails" ]; then
+      echo "container openkat-postgres-1 is unhealthy" >&2
+      exit 1
+    fi
+    if [ "$named" != postgres ] && [ -e "$STUB_DIR/start_fails" ]; then
+      echo "Error response from daemon: cannot start container" >&2
+      exit 1
+    fi
+    rc=0
+    for s in $named; do
+      if ! services "$file" | grep -qxF "$s"; then
+        echo "no such service: $s" >&2
+        exit 1
+      fi
+      if [ -e "$STUB_DIR/start_misses_$s" ]; then
+        echo "container openkat-$s-1 exited (1)" >&2
+        rc=1
+        continue
+      fi
+      rm -f "$STUB_DIR/stopped_$s"
+      [ "$s" != postgres ] || rm -f "$STUB_DIR/ps_state_postgres"
+    done
+    [ ! -e "$STUB_DIR/start_unhealthy" ] || [ "$named" = postgres ] || rc=1
+    exit "$rc"
+    ;;
+  *" up "*)
+    if [ -e "$STUB_DIR/up_prints_secret" ]; then
+      echo "failed to read .env: line 2: unterminated quoted value \"$(cat "$STUB_DIR/up_prints_secret")" >&2
+      exit 1
+    fi
+    if [ -e "$STUB_DIR/up_fails_$rel" ]; then
+      i=1
+      while [ "$i" -le 25 ]; do
+        echo "compose error line $i for $rel"
+        i=$((i + 1))
+      done
+      exit 1
+    fi
+    rm -f "$STUB_DIR"/stopped_*
+    printf '%s\n' "$rel" >"$STUB_DIR/last_up"
+    cp "$file" "$STUB_DIR/up_compose" # the release directory may be pruned
+    printf '%s\n' "$STUB_DIR/up_compose" >"$STUB_DIR/last_compose"
+    if [ -e "$STUB_DIR/up_fails_late_$rel" ]; then
+      echo "container openkat-rocky-1 is unhealthy"
+      exit 1
+    fi
+    case " $* " in
+    *" --force-recreate "*) heals=$STUB_DIR/recreate_heals ;;
+    *) heals=$STUB_DIR/up_heals ;;
+    esac
+    if [ -e "$heals" ]; then rm -f "$STUB_DIR/ps_health" "$STUB_DIR"/ps_health_* "$STUB_DIR"/ps_state_*; fi
+    ;;
+  *" stop "*)
+    if [ -e "$STUB_DIR/stop_fails" ] || [ -e "$STUB_DIR/stop_fails_$rel" ]; then
+      echo "Error response from daemon: cannot stop container" >&2
+      exit 1
+    fi
+    if [ -e "$STUB_DIR/stop_fails_postgres" ] && [ "$a" = postgres ]; then
+      echo "Error response from daemon: cannot stop container" >&2
+      exit 1
+    fi
+    # The services named, or all; one the file does not define is an error.
+    named=$(printf '%s\n' "$*" | sed 's/.* stop *//')
+    for s in ${named:-$(services "$file")}; do
+      if ! services "$file" | grep -qxF "$s"; then
+        echo "no such service: $s" >&2
+        exit 1
+      fi
+    done
+    [ -e "$STUB_DIR/stop_misses" ] && exit 0
+    for s in ${named:-$(services "$file")}; do : >"$STUB_DIR/stopped_$s"; done
+    ;;
+  *" ps "*)
+    [ -f "$STUB_DIR/last_up" ] || exit 0
+    f=$(cat "$STUB_DIR/last_compose")
+    case " $* " in
+    *" -q "*)
+      # docker compose ... ps -a -q [service]: the container ids.
+      if [ "$a" = -q ]; then
+        for s in $(services "$f"); do if present "$s"; then printf 'id-%s\n' "$s"; fi; done
+      elif present "$a"; then
+        printf 'id-%s\n' "$a"
+      fi
+      exit 0
+      ;;
+    esac
+    # docker compose ... ps -a --format json: one line per container. State
+    # from ps_state_<service> (default running); Health, for a service with a
+    # health check, from ps_health_<service>, else ps_health, else healthy.
+    hc=$(checked "$f")
+    for s in $(services "$f"); do
+      present "$s" || continue
+      state=$(state_of "$s")
+      # Without -a, as Compose: only what runs.
+      case " $* " in *" -a "*) ;; *) [ "$state" = running ] || continue ;; esac
+      health=""
+      if printf '%s\n' "$hc" | grep -qxF "$s"; then
+        health=$(cat "$STUB_DIR/ps_health_$s" 2>/dev/null || cat "$STUB_DIR/ps_health" 2>/dev/null || echo healthy)
+      fi
+      printf '{"Service":"%s","Name":"openkat-%s-1","State":"%s","Health":"%s"}\n' "$s" "$s" "$state" "$health"
+    done
+    ;;
+  esac
+  ;;
+esac
+exit 0

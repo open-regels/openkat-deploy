@@ -1,0 +1,10 @@
+#!/bin/sh
+# Stands in for every other program that owner.sh starts, used by owner.bats:
+# logs its arguments and its environment, then runs the real one.
+name=${0##*/}
+printf '%s %s\n' "$name" "$*" >>"$STUB_DIR/argv.log"
+/usr/bin/env >>"$STUB_DIR/program.env"
+for dir in /usr/local/bin /usr/bin /bin; do
+  if [ -x "$dir/$name" ]; then exec "$dir/$name" "$@"; fi
+done
+exit 127

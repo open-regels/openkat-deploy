@@ -1,0 +1,22 @@
+# What test/smoke.sh changes in compose.yml: no port but rocky's, on another number,
+# and names and paths that are not those of the VM.
+services:
+  rocky:
+    ports: !override
+      - "127.0.0.1:${SMOKE_PORT:?}:8000"
+  boefje:
+    environment:
+      BOEFJES_DOCKER_NETWORK: ${SMOKE_PROJECT:?}_boefjes
+  caddy:
+    ports: !reset []
+    volumes: !override
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./static:/srv/static:ro
+      # Not /opt/openkat/www: Docker would make that directory on this computer.
+      - ${SMOKE_WORK:?}/www:/srv/status:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+networks:
+  boefjes:
+    name: ${SMOKE_PROJECT:?}_boefjes
