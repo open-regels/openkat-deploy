@@ -174,13 +174,34 @@ compose)
       exit 1
     fi
     ;;
-  *" up "*" --no-recreate "*" postgres "*)
-    # PostgreSQL alone, for the snapshot; the rest stays as it is.
-    if [ -e "$STUB_DIR/pg_up_fails" ]; then
+  *" up "*" --no-recreate "*)
+    # Only the services named at the end: PostgreSQL for a dump, or what a nightly
+    # back-up had stopped. The rest stays as it is.
+    named=$(printf '%s\n' "$*" | sed 's/.* --wait-timeout [0-9]* //')
+    if [ "$named" = postgres ] && [ -e "$STUB_DIR/pg_up_fails" ]; then
       echo "container openkat-postgres-1 is unhealthy" >&2
       exit 1
     fi
-    rm -f "$STUB_DIR/stopped_postgres" "$STUB_DIR/ps_state_postgres"
+    if [ "$named" != postgres ] && [ -e "$STUB_DIR/start_fails" ]; then
+      echo "Error response from daemon: cannot start container" >&2
+      exit 1
+    fi
+    rc=0
+    for s in $named; do
+      if ! services "$file" | grep -qxF "$s"; then
+        echo "no such service: $s" >&2
+        exit 1
+      fi
+      if [ -e "$STUB_DIR/start_misses_$s" ]; then
+        echo "container openkat-$s-1 exited (1)" >&2
+        rc=1
+        continue
+      fi
+      rm -f "$STUB_DIR/stopped_$s"
+      [ "$s" != postgres ] || rm -f "$STUB_DIR/ps_state_postgres"
+    done
+    [ ! -e "$STUB_DIR/start_unhealthy" ] || [ "$named" = postgres ] || rc=1
+    exit "$rc"
     ;;
   *" up "*)
     if [ -e "$STUB_DIR/up_prints_secret" ]; then

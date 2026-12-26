@@ -261,11 +261,21 @@ releases the hold. Renovate proposes digest and patch updates as usual (6.10).
 A deploy that changes an image pauses OpenKAT. The reconciler:
 
 1. stops every service except Postgres;
-2. runs `pg_dumpall` into `/opt/openkat/backups/pre-<release>/postgres.sql`;
+2. runs `pg_dumpall` into `/opt/openkat/backups/pre-<release>-<UTC time>/postgres.sql`;
 3. stops Postgres and archives `xtdb-data` and `bytes-data` into the same directory with
    `tar`, from a throwaway container;
 4. records the snapshot in `state.json`;
 5. proceeds with the apply.
+
+`<release>` is the release about to be deployed. The directory also holds `compose.yml` and
+`release` (its id) of the release that wrote the data, because a restore needs that
+version. It has its final name only when it is complete.
+
+A snapshot that fails brings the old release back and writes the hold file. A run that is
+cut off leaves a marker: the next run first brings the old release back and tries the
+snapshot once more; after a second cut-off it writes the hold file. When the upgrade had
+already started, the old release is not started again, because its data may have been
+migrated. While OpenKAT is down, every status says so.
 
 The stack is stopped while it is taken, so XTDB, Bytes and Postgres are consistent with
 each other and no scan writes after it. Scans that were running are lost. The five most
@@ -275,10 +285,13 @@ recent snapshots are kept, as on Operaton ACC. `/opt/openkat/backups` is on the 
 
 ### 6.7 Back-ups
 
-- **Nightly**, `openkat-backup.timer` runs `backup.sh` at 03:00: `pg_dumpall`, and `tar` of
-  `xtdb-data` and `bytes-data` taken while the stack is stopped for a few minutes, plus
-  `.env`, into `/opt/openkat/backups/nightly/<date>/`. Seven are kept. The back-up takes
-  the reconciler's lock, so the two never run at once.
+- **Nightly**, `openkat-backup.timer` runs `backup.sh` at 03:00 UTC: `pg_dumpall`, and `tar`
+  of `xtdb-data` and `bytes-data` taken while the stack is stopped for a few minutes, plus
+  `.env` and the `compose.yml` and id of the release that ran, into
+  `/opt/openkat/backups/nightly/<date>/`. Seven are kept. The back-up takes the
+  reconciler's lock, so the two never run at once. It starts only what it stopped, and
+  the reconciler does so when a back-up is cut off. The status shows the last back-up's
+  time and result.
 - **Off the VM:** Azure Backup protects the VM's disks daily, with 30 days' retention,
   configured by `provision.sh` from the product owner's `az` session. The VM holds no
   Azure credential.

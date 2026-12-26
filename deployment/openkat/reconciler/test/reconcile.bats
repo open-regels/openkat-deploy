@@ -30,6 +30,10 @@
 #                            lines; it also fails when the service has no
 #                            container or does not run
 #   pg_up_fails              PostgreSQL alone does not come up for the snapshot
+#   start_fails, start_misses_<service>, start_unhealthy
+#                            an `up --no-recreate` of the services a nightly
+#                            back-up stopped (backup/test) starts nothing, starts
+#                            all but that one, or starts all but fails
 #   tar_fails_<volume>, tar_empty_<volume>
 #                            the archive container of that volume fails halfway,
 #                            or writes nothing
@@ -505,11 +509,15 @@ digest() { printf "$1%.0s" $(seq 64); }
 
 # --- The snapshot before other images ---
 
-# complete <snapshot>: a directory with the three files, none empty, for its owner.
+# complete <snapshot> [release]: a directory with the three files and the release
+# that wrote the data, none empty, for its owner; with [release], it is that one.
 complete() {
   local d="$OKAT_ROOT/backups/$1"
   [[ "$1" =~ ^pre-[0-9a-f]{12}-[0-9]{8}T[0-9]{6}Z$ ]]
-  [ "$(ls -A "$d" | tr '\n' ' ')" = "bytes-data.tgz postgres.sql xtdb-data.tgz " ]
+  [ "$(LC_ALL=C ls -A "$d" | tr '\n' ' ')" = "bytes-data.tgz compose.yml postgres.sql release xtdb-data.tgz " ]
+  [[ "$(cat "$d/release")" =~ ^[0-9a-f]{12}$ ]]
+  grep -q '^services:' "$d/compose.yml"
+  [ -z "${2:-}" ] || [ "$(cat "$d/release")" = "$2" ]
   [ -s "$d/postgres.sql" ]; [ -s "$d/xtdb-data.tgz" ]; [ -s "$d/bytes-data.tgz" ]
   [ "$(stat -c %a "$d")" = 700 ]
   [ "$(stat -c %a "$d/postgres.sql")" = 600 ]
@@ -551,8 +559,62 @@ next_images() {
   [ "$(dumps)" = "$c exec -T postgres sh -c pg_dumpall -U \"\$POSTGRES_USER\"" ]
   [ "$(state .last_backup.snapshot)" = "$(snapshots)" ]
   [[ "$(snapshots)" == "pre-$REL-"* ]]
-  complete "$(snapshots)"
+  complete "$(snapshots)" "$FIRST"
   [ ! -e "$OKAT_ROOT/hold" ]
+}
+
+@test "a snapshot holds the release that wrote its data, also after that one is pruned" {
+  next_images
+  cp "$OKAT_ROOT/releases/$FIRST/compose.yml" "$BATS_TEST_TMPDIR/first.yml"
+  reconcile
+  s=$(snapshots)
+  write_compose "$OK_REF2" "" third
+  deploy third
+  [ ! -e "$OKAT_ROOT/releases/$FIRST" ]
+  complete "$s" "$FIRST"
+  cmp "$OKAT_ROOT/backups/$s/compose.yml" "$BATS_TEST_TMPDIR/first.yml"
+}
+
+@test "without the release that wrote the data there is no snapshot, and nothing is stopped" {
+  next_images
+  mkdir "$BATS_TEST_TMPDIR/bin"
+  printf '#!/bin/sh\nexit 1\n' >"$BATS_TEST_TMPDIR/bin/cp"
+  chmod +x "$BATS_TEST_TMPDIR/bin/cp"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" reconcile
+  snapshot_failed "release $FIRST could not be written"
+  [ "$(steps)" = "pull " ]
+  [ -z "$(snapshots)" ]
+  [ "$(state .snapshot_busy)" = null ]
+}
+
+@test "a snapshot without its compose.yml or its release is not whole" {
+  next_images
+  killed_after_up
+  s=$(state .migration_risk.snapshot)
+  complete "$s" "$FIRST"
+  touch "$STUB_DIR/up_fails_$REL"
+  echo unhealthy >"$STUB_DIR/ps_health"
+  cp "$OKAT_ROOT/state.json" "$BATS_TEST_TMPDIR/state.json"
+  for f in compose.yml release; do
+    mv "$OKAT_ROOT/backups/$s/$f" "$BATS_TEST_TMPDIR/$f"
+    reconcile
+    grep -qx "snapshot: $s, which is gone or not complete" "$OKAT_ROOT/hold"
+    mv "$BATS_TEST_TMPDIR/$f" "$OKAT_ROOT/backups/$s/$f"
+    rm "$OKAT_ROOT/hold"
+    cp "$BATS_TEST_TMPDIR/state.json" "$OKAT_ROOT/state.json"
+  done
+}
+
+@test "a snapshot after an upgrade that was cut off names that upgrade, which may have migrated the data" {
+  next_images
+  killed_after_up
+  echo unhealthy >"$STUB_DIR/ps_health" # or it would be finished as it is
+  touch "$STUB_DIR/up_heals"
+  age_snapshot
+  reconcile
+  [ "$(st .state)" = running ]
+  complete "$aged" "$FIRST"
+  complete "$(state .last_backup.snapshot)" "$REL"
 }
 
 @test "a release without an image change takes no snapshot" {

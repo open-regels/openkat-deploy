@@ -121,8 +121,10 @@
 #
 # The snapshot is backups/pre-<release>-<UTC time>/ with postgres.sql,
 # xtdb-data.tgz and bytes-data.tgz, taken while everything is stopped but, for the
-# dump, PostgreSQL: OpenKAT is down from then until the release is up. It is made
-# in backups/.incomplete and gets its name only when all three files are complete,
+# dump, PostgreSQL: OpenKAT is down from then until the release is up. <release> is
+# the one about to be deployed; the one that wrote the data, which a restore needs,
+# is in the files release (its id) and compose.yml. It is made in
+# backups/.incomplete and gets its name only when all five files are complete,
 # so a directory named pre-* is a whole snapshot. What a killed run left behind is
 # removed by the next one, which starts PostgreSQL itself when it is stopped.
 #
@@ -152,6 +154,18 @@
 # An upgrade that was killed after its `up` is finished without a second snapshot
 # when its release is verified: that one would hold data that may be migrated, and
 # would stop a healthy stack.
+#
+# The nightly back-up (../backup/backup.sh) stops OpenKAT too, under the same lock.
+# nightly_busy in state.json holds the services that it stopped, from before its
+# first stop until they run again. A run that finds it starts exactly these
+# (after_nightly), before the fetch and also under a hold file: the back-up stopped
+# them, not a person. Until they all run, every run warns, and "running" is
+# published as "broken". An open site is stopped at once and not started again. A
+# snapshot that was cut off, migration_risk, down or site_open goes first: then
+# nothing is started for the back-up, and nightly_busy is dropped. The status
+# carries last_nightly, what came of the last back-up, and warns when that went
+# wrong or none was tried for 26 hours; before the first one, counted from
+# nightly_since, the first run that found none.
 #
 # A failed deploy restores the release that ran before it, but only when that
 # cannot cross a migration: every service with an image that owns data pins the
@@ -254,6 +268,10 @@ case $keep_snapshots in '' | *[!0-9]*) usage ;; esac
 case $dump_timeout in '' | *[!0-9]*) usage ;; esac
 case $archive_timeout in '' | *[!0-9]*) usage ;; esac
 case $lock_wait in '' | *[!0-9]*) usage ;; esac
+
+# Run by hand, `compose exec` would read from the terminal, and under `timeout`,
+# which puts it in the background, be stopped for it.
+exec </dev/null
 
 dir=$root
 repo=$dir/repo
@@ -395,15 +413,21 @@ write_status() {
   jq --arg at "$(now)" --arg w "$warning" --argjson m "$match" --arg h "$reason" \
     --argjson secrets "$(secrets)" '{
     checked_at: $at,
-    state: .state,
+    state: (if .nightly_busy and .state == "running" then "broken" else .state end),
     hold_reason: (if .state == "held" or (.down and $h != "") then $h else null end),
     target: .target,
     running: .running,
     previous: .previous,
     last_attempt: .last_attempt,
     last_backup: .last_backup,
+    last_nightly: .last_nightly,
     reconciler: {commit: .target.commit, matches_repo: $m},
-    warning: (if $w == "" then null else $w end)
+    warning: ([(if $w == "" then empty else $w end),
+      (if .nightly_busy then "OpenKAT is down: the services that the nightly back-up stopped are not all up again" else empty end),
+      (if .last_nightly.error then "the nightly back-up of \(.last_nightly.at) (\(.last_nightly.result)): \(.last_nightly.error)" else empty end),
+      ((.last_nightly.at // .nightly_since) as $since
+        | if $since and now - ($since | fromdateiso8601) > 26 * 3600 then "no nightly back-up since \($since)" else empty end)]
+      | if . == [] then null else join("; ") end)
   } | walk(if type == "string" then reduce $secrets[] as $x (.; split($x) | join("[redacted]")) else . end)
   ' "$state_file" >"$status_file.tmp"
   mv -f "$status_file.tmp" "$status_file"
@@ -414,7 +438,7 @@ write_status() {
 finish() {
   state=$1
   if [ "$verified" = yes ]; then
-    jset 'del(.site_open, .down)'
+    jset 'del(.site_open, .down, .nightly_busy)'
   elif [ "$cmd" = run ]; then
     close_site
   fi
@@ -815,7 +839,8 @@ last_ran() { jget '.running.release // .previous.release'; }
 
 # whole <directory>: whether it holds a whole snapshot.
 whole() {
-  [ -s "$1/postgres.sql" ] && [ -s "$1/xtdb-data.tgz" ] && [ -s "$1/bytes-data.tgz" ]
+  [ -s "$1/postgres.sql" ] && [ -s "$1/xtdb-data.tgz" ] && [ -s "$1/bytes-data.tgz" ] &&
+    [ -s "$1/compose.yml" ] && [ -s "$1/release" ]
 }
 
 # only <release> [service]: whether nothing of the project runs but [service],
@@ -901,8 +926,13 @@ volumes_there() {
 }
 
 # take <release>: stop everything and write the three files into $incomplete, with
-# the compose file of <release>.
+# the compose file of <release>, after that file and the id themselves.
 take() {
+  if ! cp "$dir/releases/$1/compose.yml" "$incomplete/compose.yml" 2>>"$work/out" ||
+    ! printf '%s\n' "$1" >"$incomplete/release"; then
+    say "compose.yml and the id of release $1 could not be written"
+    return 1
+  fi
   names=$(services "$dir/releases/$1/compose.yml" | grep -vx postgres) || names=""
   stopped=yes
   # Service names are [a-z0-9_-]: split on purpose, one argument each.
@@ -1030,8 +1060,11 @@ prune() {
   done
 }
 
-# link_current <release>: repoint `current` in one rename (GNU mv -T).
+# link_current <release>: repoint `current` in one rename (GNU mv -T). It is for
+# people: a run killed before this leaves it behind until the next one, so the
+# scripts read state.json.
 link_current() {
+  [ "$(readlink "$dir/current")" != "releases/$1" ] || return 0
   rm -f "$dir/.current.tmp"
   ln -s "releases/$1" "$dir/.current.tmp"
   mv -fT "$dir/.current.tmp" "$dir/current"
@@ -1152,6 +1185,8 @@ stop_site() {
     printf 'release %s: %s (%s)\n' "$open_rel" "$closed" "$open_why" >"$hold" ||
       echo "the hold file could not be written" >&2
   fi
+  # Or, when this run is killed after the stop, the next would start it again.
+  if [ -n "$(jget .nightly_busy)" ]; then jset 'del(.nightly_busy)' || true; fi
   names=$(services "$dir/releases/$open_rel/compose.yml" | grep -vx postgres) || names=""
   # Service names are [a-z0-9_-]: split on purpose, one argument each. Without
   # any, a file this script cannot read, compose stops all.
@@ -1166,7 +1201,7 @@ stop_site() {
     if grep -qF "$not_stopped_text" "$hold"; then
       sed "s/$not_stopped_text/$closed/" "$hold" >"$work/hold" && cat "$work/hold" >"$hold"
     fi
-    jset 'del(.site_open)'
+    jset 'del(.site_open, .nightly_busy)'
   else
     jset --arg r "$open_rel" '.site_open = $r'
   fi
@@ -1244,7 +1279,11 @@ keep_running() {
     warning="${warning:+$warning; }running release $kr is open: $site_why"
     return 1
   fi
-  verify "$kr" && return 0
+  if verify "$kr"; then
+    # The run that recorded it may have been killed before this.
+    link_current "$kr" || true
+    return 0
+  fi
   how=re-applied
   if ! attempt "$kr" reapply; then
     how="re-applied it and recreated"
@@ -1325,6 +1364,44 @@ still_down() {
     finish waiting
   fi
   verified=no # what follows is not about this release
+}
+
+# after_nightly: at the start of a run, when a nightly back-up was cut off: start the
+# services that it had stopped, and nothing else, also under a hold file; see "The
+# nightly back-up" at the top of this file. PostgreSQL, when it only ran for the
+# dump, is stopped again. When it does not work the next run tries again.
+after_nightly() {
+  [ -n "$(jget .nightly_busy)" ] || return 0
+  if [ -n "$(jget '.snapshot_busy // .migration_risk // .down // .site_open')" ]; then
+    jset 'del(.nightly_busy)'
+    return 0
+  fi
+  cur=$(last_ran)
+  [ -n "$cur" ] && [ -f "$dir/releases/$cur/compose.yml" ] || return 0
+  bounded 60 docker info >/dev/null 2>&1 && volumes_there || return 0
+  jget '.nightly_busy.services[]' >"$work/nightly"
+  # A release deployed since may not have them all.
+  names=$(services "$dir/releases/$cur/compose.yml" | grep -xF -f "$work/nightly") || names=""
+  if [ -n "$names" ]; then
+    # Not `start`, and --no-deps: a service that a person stopped stays stopped.
+    # shellcheck disable=SC2086 # service names are [a-z0-9_-]: split on purpose
+    (limit=$((health_timeout + 60)) && compose "$cur" up -d --no-deps --no-recreate --pull never \
+      --wait --wait-timeout "$health_timeout" $names) >>"$work/out" 2>&1 || true
+  fi
+  if ! grep -qx postgres "$work/nightly"; then compose "$cur" stop postgres >>"$work/out" 2>&1 || true; fi
+  # All that run is enough: whether they are healthy is for the rest of the run.
+  if compose "$cur" ps --format json >"$work/ps" 2>>"$work/out" &&
+    printf '%s\n' "$names" | jq -e -R -s --slurpfile ps "$work/ps" '
+      ($ps | flatten | map(.Service)) as $up
+      | split("\n") | map(select(. != "")) | all(.[]; . as $s | any($up[]; . == $s))' >/dev/null 2>>"$work/out"; then
+    jset 'del(.nightly_busy)'
+  fi
+  look
+  if [ "$site" = open ]; then
+    saw_open "$cur"
+    if [ -e "$hold" ]; then finish held; fi
+    finish failed # "held" once it is stopped, "broken" when that fails
+  fi
 }
 
 # after_cut_off: at the start of a run, when an earlier one was killed between the
@@ -1526,7 +1603,11 @@ if [ "$cmd" = adopt ]; then
   finish running
 fi
 
-# 0. What a run that was killed during a snapshot left.
+# From when a nightly back-up is missed, until there has been one.
+[ -n "$(jget '.last_nightly // .nightly_since')" ] || jset --arg at "$(now)" '.nightly_since = $at' || true
+
+# 0. What a back-up, or a run, that was killed left.
+after_nightly
 after_cut_off
 
 # 1. Fetch the branch head into repo/, a bare repository this script owns.
