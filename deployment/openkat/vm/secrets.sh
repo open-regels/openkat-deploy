@@ -18,6 +18,12 @@
 # time: it locks /opt/openkat itself, which makes no file, and only then removes
 # what a killed run left.
 #
+# Nor are passwords made for a PostgreSQL that has its own already: without .env, but
+# with its volume (a data disk of an earlier VM, or a .env that was lost), this
+# refuses. PostgreSQL takes its passwords at its first start only, so new ones would
+# lock OpenKAT out of its data. Docker has to answer for that: install.sh ran, so it is
+# there, and when it does not answer nobody knows whether there is a volume.
+#
 # The hold file stays: hold.sh with HOLD_ACTION=release removes it.
 #
 # Prints no secret, and hands none to another process as an argument. Its output
@@ -89,6 +95,12 @@ if [ -e "$env_file" ]; then
   hold_note
   echo DONE
   exit 0
+fi
+
+volumes=$(timeout -k 10 60 docker volume ls -q 2>/dev/null) ||
+  die "docker does not answer, so whether there is old data is not known. Nothing written. On the VM: sudo systemctl status docker"
+if printf '%s\n' "$volumes" | grep -qxF openkat_postgres-data; then
+  die "there is no $env_file, but there is data that needs the old one (the volume openkat_postgres-data). Nothing written. Put the .env of the newest back-up back: README, \"The old disk on a new VM\""
 fi
 
 tmp=""

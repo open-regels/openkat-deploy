@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # cutover-dns.sh: makes the DNS record openkat.open-regels.nl, an A record with the
 # address of the VM and a TTL of 300. The owner runs it, signed in with `az`, once
-# OpenKAT runs; after it Caddy can get its certificate:
+# OpenKAT runs; after it, and a restart, Caddy can get its certificate:
 #   SUBSCRIPTION=<name or id> bash cutover-dns.sh [--yes]
 # It shows the record and asks; with --yes it does not ask.
 # Design: docs/superpowers/specs/2026-11-29-openkat-vm-design.md, 6.8 and 6.11.
@@ -122,5 +122,8 @@ read_zone
 now=$(set_of "$RECORD" A)
 [ "$(jq -r '"\([.ARecords[]?.ipv4Address] | join(" ")) \(.TTL)"' <<<"${now:-null}")" = "$new $TTL" ] ||
   die "the record was made, but Azure does not show it as it should be. Look at it in the Azure portal."
-say "Done: the record exists. Caddy asks for the certificate by itself, usually within"
-say "ten minutes. Then: deployment/openkat/owner.sh check"
+# It has asked since OpenKAT started, in vain, and waits longer after each time, up to a
+# day. A restart makes it ask at once.
+say "Done: the record exists. Now let Caddy ask for the certificate again. On the VM:"
+say "  sudo docker compose -p openkat restart caddy"
+say "Wait five minutes. Then: deployment/openkat/owner.sh check"

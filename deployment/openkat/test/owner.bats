@@ -898,6 +898,8 @@ one_failure() { # one_failure LABEL TEXT
   one_failure reconciler 'install it again'
   write_status '.reconciler.matches_repo = null'
   one_failure reconciler 'install it again'
+  write_status '.reconciler |= (.matches_repo = false | .differs = ["backup.sh", "openkat-backup.timer"])'
+  one_failure reconciler '(backup.sh, openkat-backup.timer): install it again'
   write_status '.warning = "the disk is nearly full"'
   one_failure warnings 'the disk is nearly full'
   write_status '.last_nightly |= (.result = "failed" | .error = "it was cut off")'

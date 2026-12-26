@@ -56,13 +56,13 @@ Not pinned, on purpose:
 | `audit` | `zizmor.yml` | every pull request, `main` | yes | the workflows (zizmor: every action a commit hash, least permissions), and `renovate.json` |
 | `scan` | `semgrep.yml` | every pull request, `main` | yes | Semgrep Code and Supply Chain |
 | `test` | `ci.yml` | every pull request, `main` | yes | shellcheck, `security.txt` valid for 60 more days, `caddy validate`, `cloud-init schema`, all bats tests but the kill sweeps; `vm.bats` also as root |
-| `smoke` | `smoke.yml` | pull requests that change `compose.yml` or the test; by hand | no | the real stack, started once by the real reconciler |
+| `smoke` | `smoke.yml` | pull requests that change `compose.yml`, the Caddyfile, `reconcile.sh`, `vm/secrets.sh` or the test; by hand | no | the real stack, started once by the real reconciler |
 | `kill-sweep` | `kill-sweep.yml` | every night; pull requests that change `reconcile.sh`, `backup.sh` or the sweeps; by hand | no | kills the reconciler and the back-up before each command they run, and checks that OpenKAT comes back |
 
 **Why `smoke` and `kill-sweep` are not required.** They run only for some files. GitHub waits
 for a required check that did not start, and never lets such a pull request merge. So look at
-them yourself: `smoke` before merging a change of `compose.yml`, `kill-sweep` before merging a
-change of the reconciler or the back-up.
+them yourself: `smoke` before merging a change of a file that starts it, `kill-sweep` before
+merging a change of the reconciler or the back-up.
 
 Required checks match by job name: renaming a job means changing the ruleset. `audit`, `scan`
 and `test` have no filter on branches or paths, so no pull request can skip them.
@@ -111,6 +111,8 @@ what the ruleset has to be. CI does not apply it.
 
 It requires a pull request with zero approvals, merged with a merge commit, and it blocks
 deleting `main` and force pushes. Nobody can bypass it.
+`require_extra_approval_for_unattributed_changes` is off: there is nobody who could give that
+extra approval, so it would block the merge.
 
 An admin creates it once, after the three checks have reported on a pull request into `main`: a
 required check that never reported blocks every merge.

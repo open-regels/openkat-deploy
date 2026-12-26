@@ -97,6 +97,8 @@ setup() {
   export OKAT_REPO_URL="$BATS_TEST_TMPDIR/origin.git"
   export OKAT_STATUS_FILE="$BATS_TEST_TMPDIR/www/deploy-status.json"
   export OKAT_INSTALLED_RECONCILER="$SCRIPT"
+  export OKAT_INSTALLED_BACKUP="$SRC/../backup/backup.sh"
+  export OKAT_INSTALLED_UNITS="$BATS_TEST_TMPDIR/units"
   unset OKAT_BRANCH OKAT_BASE_URL OKAT_HEALTH_TIMEOUT OKAT_KEEP_SNAPSHOTS
   unset OKAT_VERIFY_TRIES OKAT_LOCK_WAIT OKAT_DUMP_TIMEOUT OKAT_ARCHIVE_TIMEOUT
   STATUS="$OKAT_STATUS_FILE"
@@ -108,6 +110,11 @@ setup() {
   git init -q "$WORK"
   mkdir -p "$WORK/deployment/openkat/reconciler" "$WORK/deployment/openkat/static/.well-known"
   cp "$SCRIPT" "$WORK/deployment/openkat/reconciler/reconcile.sh"
+  mkdir "$WORK/deployment/openkat/backup" "$OKAT_INSTALLED_UNITS"
+  cp "$OKAT_INSTALLED_BACKUP" "$WORK/deployment/openkat/backup/"
+  cp "$SRC"/openkat-reconcile.* "$WORK/deployment/openkat/reconciler/"
+  cp "$SRC"/../backup/openkat-backup.* "$WORK/deployment/openkat/backup/"
+  cp "$SRC"/openkat-reconcile.* "$SRC"/../backup/openkat-backup.* "$OKAT_INSTALLED_UNITS/"
   echo "Contact: mailto:security@example.invalid" >"$WORK/deployment/openkat/static/.well-known/security.txt"
   write_compose
   write_caddy
@@ -290,6 +297,44 @@ digest() { printf "$1%.0s" $(seq 64); }
   [ "$(st .running.images.xtdb.ref)" = "$XT_REF" ]
   [ "$(st '.running.images | keys | join(" ")')" = "boefjes bytes mula octopoes postgres rocky xtdb" ]
   [ "$(st .reconciler.matches_repo)" = true ]
+}
+
+@test "the status names each installed file that is not the one of the repository" {
+  lib="$BATS_TEST_TMPDIR/lib"
+  mkdir "$lib"
+  cp "$SCRIPT" "$OKAT_INSTALLED_BACKUP" "$lib/"
+  export OKAT_INSTALLED_RECONCILER="$lib/reconcile.sh" OKAT_INSTALLED_BACKUP="$lib/backup.sh"
+  deploy first
+  [ "$(st .reconciler.matches_repo)" = true ]
+  [ "$(st '.reconciler.differs | join(" ")')" = "" ]
+  n=0
+  for f in "$lib/reconcile.sh" "$lib/backup.sh" "$OKAT_INSTALLED_UNITS"/*; do
+    cp "$f" "$BATS_TEST_TMPDIR/keep"
+    echo "# older" >>"$f"
+    reconcile
+    [ "$(st .reconciler.matches_repo)" = false ]
+    [ "$(st '.reconciler.differs | join(" ")')" = "${f##*/}" ]
+    # A file that is not there, or is empty, is not up to date either.
+    rm "$f"
+    reconcile
+    [ "$(st '.reconciler.differs | join(" ")')" = "${f##*/}" ]
+    : >"$f"
+    reconcile
+    [ "$(st '.reconciler.differs | join(" ")')" = "${f##*/}" ]
+    cp "$BATS_TEST_TMPDIR/keep" "$f"
+    n=$((n + 1))
+  done
+  [ "$n" -eq 6 ]
+  reconcile
+  [ "$(st .reconciler.matches_repo)" = true ]
+  # What counts is the commit that was fetched: also a file that it no longer has.
+  echo "# newer" >>"$WORK/deployment/openkat/backup/backup.sh"
+  rm "$WORK/deployment/openkat/reconciler/openkat-reconcile.timer"
+  push newer
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .reconciler.matches_repo)" = false ]
+  [ "$(st '.reconciler.differs | join(" ")')" = "backup.sh openkat-reconcile.timer" ]
 }
 
 @test "the status says when services that share an image pin or run different ones" {
@@ -1572,8 +1617,30 @@ add_service() {
   absent -q SECRET-MARKER "$STATUS"
   absent -q SECRET-MARKER "$OKAT_ROOT/state.json"
   case "$(st .last_attempt.error)" in *"compose up"*journal*) ;; *) false ;; esac
-  # The raw output goes to the journal (stderr) instead.
-  case "$output" in *SECRET-MARKER-2*) ;; *) false ;; esac
+  # The output goes to the journal (stderr) instead, without the secret.
+  case "$output" in *'unterminated quoted value "[redacted]'*) ;; *) false ;; esac
+  case "$output" in *SECRET-MARKER*) false ;; esac
+}
+
+@test "the journal gets no .env value, of a longer one no part, and nothing when .env cannot be read" {
+  deploy first
+  # A value that begins with another one, a quoted one, and a line that is no setting.
+  printf 'POSTGRES_PASSWORD=SECRET-MARKER-1\nQUEUE_URI="SECRET-MARKER-1/TAIL-3"\nLOOSE-LINE-4\n' >"$OKAT_ROOT/.env"
+  echo 'SECRET-MARKER-1/TAIL-3 LOOSE-LINE-4' >"$STUB_DIR/up_prints_secret"
+  write_compose "" "" second
+  push second
+  run reconcile
+  [ "$status" -eq 0 ]
+  case "$output" in *'value "[redacted] [redacted]'*) ;; *) false ;; esac
+  case "$output" in *SECRET-MARKER* | *TAIL-3* | *LOOSE-LINE*) false ;; esac
+  rm "$OKAT_ROOT/.env"
+  mkdir "$OKAT_ROOT/.env" # cannot be read, also not by root
+  write_compose "" "" third
+  push third
+  run reconcile
+  [ "$status" -eq 0 ]
+  case "$output" in *'cannot be shown'*) ;; *) false ;; esac
+  case "$output" in *SECRET-MARKER* | *TAIL-3* | *LOOSE-LINE*) false ;; esac
 }
 
 @test "a .env value that reaches a published string is redacted" {
@@ -2948,6 +3015,62 @@ age_snapshot() {
   [ "$(st .state)" = broken ]
   [[ "$(st .warning)" == *"$STOPPED"* ]]
   [ -e "$OKAT_ROOT/hold" ]
+}
+
+# failed_and_retried: an upgrade that failed while its containers run, and that a
+# person tries again: no marker of a cut-off run is left, only migration_risk.
+failed_and_retried() {
+  deploy first
+  write_compose "$OK_NEWER" "" c
+  push c
+  touch "$STUB_DIR/up_fails_late_$REL"
+  reconcile
+  [ "$(st .state)" = failed ]
+  [ "$(state '.migration_risk.release')" = "$REL" ]
+  [ "$(state '.snapshot_busy // .down')" = null ]
+  rm "$STUB_DIR/up_fails_late_$REL" "$OKAT_ROOT/hold"
+  reconcile retry "$REL"
+  opened
+  clear_calls
+}
+
+@test "an upgrade that is tried again and turns out open: stopped before the pull" {
+  failed_and_retried
+  reconcile
+  [ "$(calls | grep -c ' pull ')" -eq 0 ]
+  [ -z "$(ups)$(dumps)" ]
+  stopped_once "$REL"
+  [ "$(st .state)" = held ]
+  [[ "$(st .warning)" == *"$STOPPED"* ]]
+  [ "$(cat "$OKAT_ROOT/hold")" = "release $REL: $STOPPED ($WHY)" ]
+  # Once the cause is gone it goes on as before.
+  closed_again
+  rm "$OKAT_ROOT/hold"
+  reconcile
+  [ "$(st .state)" = running ]
+  [ "$(st .running.release)" = "$REL" ]
+}
+
+@test "the same when the stop fails: broken, and nothing is pulled" {
+  failed_and_retried
+  touch "$STUB_DIR/stop_fails"
+  reconcile
+  [ "$(calls | grep -c ' pull ')" -eq 0 ]
+  [ "$(st .state)" = broken ]
+  [[ "$(st .warning)" == *"$OPEN"* ]]
+  [ -e "$OKAT_ROOT/hold" ]
+}
+
+@test "an upgrade that is tried again and gives no clear answer is not stopped for that" {
+  failed_and_retried
+  closed_again
+  echo 500 >"$STUB_DIR/login_status"
+  touch "$STUB_DIR/pull_fails_$REL"
+  reconcile
+  [ "$(calls | grep -c ' pull ')" -eq 1 ]
+  [ -z "$(stops)" ]
+  [ "$(st .state)" = waiting ]
+  [ ! -e "$OKAT_ROOT/hold" ]
 }
 
 @test "an upgrade that was cut off and seemed down is up again: nothing says that OpenKAT is down" {

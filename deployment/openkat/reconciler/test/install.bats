@@ -251,6 +251,21 @@ chown openkat:openkat $R/.env" ]
   done
 }
 
+@test "the reconciler looks for the installed files where they are put" {
+  run install_it
+  [ "$status" -eq 0 ]
+  local lib units
+  lib=$(sed -n 's/^installed=.*:-\(.*\)}$/\1/p' "$SRC/reconcile.sh")
+  units=$(sed -n 's/^installed_units=.*:-\(.*\)}$/\1/p' "$SRC/reconcile.sh")
+  cmp "$SRC/reconcile.sh" "$P$lib"
+  cmp "$BACKUP/backup.sh" "$P$(sed -n 's/^installed_backup=.*:-\(.*\)}$/\1/p' "$SRC/reconcile.sh")"
+  cmp "$SRC/openkat-reconcile.service" "$P$units/openkat-reconcile.service"
+  cmp "$BACKUP/openkat-backup.timer" "$P$units/openkat-backup.timer"
+  # Every file that is put there, and no other, is one that it compares.
+  [ "$(cd "$P" && find usr etc -type f | sed 's|.*/||' | sort)" = \
+    "$(sed -n '/^outdated() {/,/^}/p' "$SRC/reconcile.sh" | grep -oE '(reconciler|backup)/[a-z-]+[.](sh|service|timer)' | sed 's|.*/||' | sort -u)" ]
+}
+
 @test "it stops before any change when a file to install is missing" {
   copy=$BATS_TEST_TMPDIR/repo
   mkdir -p "$copy"

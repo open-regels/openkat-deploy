@@ -492,7 +492,10 @@ if has ip; then
 fi
 # A resource of its own, not --data-disk-sizes-gb of `vm create`: so it has this
 # name, and a VM that is made again gets the same disk.
+# Whether this run made it is remembered for the last lines: `inspect` finds one either way.
+new_disk=no
 if has disk; then
+  new_disk=yes
   make "data disk $DISK_NAME" disk create --resource-group "$RESOURCE_GROUP" --name "$DISK_NAME" \
     --location "$LOCATION" --size-gb "$DISK_GB" --sku Premium_LRS
 fi
@@ -553,12 +556,19 @@ say "Public IP: $ip"
 say ""
 say "The VM now installs itself, in about ten minutes. Then:"
 say "  ssh $ADMIN_USER@$ip sudo cloud-init status --long"
-say "has to say: status: done. OpenKAT itself does not start yet: the VM waits for its"
-say "secrets."
+say "has to say: status: done. OpenKAT itself does not start yet: the VM is on hold."
 say "If it says error: /var/log/cloud-init-output.log on the VM tells why. Solve that, then"
 say "run there: sudo openkat-first-boot"
-if [ "$real" = yes ]; then
+if [ "$real" = yes ] && [ "$new_disk" = yes ]; then
   say "Next: deployment/openkat/owner.sh send secrets"
+elif [ "$real" = yes ]; then
+  # Data of an earlier VM, or an empty disk of a run that stopped halfway. Azure does not
+  # say which; the first boot looks.
+  say "The data disk $DISK_NAME was there before this run. Next, look what the VM found on it:"
+  say "  ssh $ADMIN_USER@$ip sudo cat /opt/openkat/hold"
+  say "When it holds data of an earlier VM, do NOT send secrets: new passwords do not fit that"
+  say "data. Follow \"The old disk on a new VM\" in the README."
+  say "Send secrets (deployment/openkat/owner.sh) only when it says: waiting for secrets"
 else
   say "This is a test. Do not use owner.sh for this VM: it always acts on the real OpenKAT."
 fi

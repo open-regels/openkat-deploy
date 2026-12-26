@@ -54,6 +54,11 @@ sets it itself, when a person has to look first.
 You need Linux (or WSL on Windows) with `az`, `jq`, `curl`, `git`, `tar`, `xz` and an SSH
 key in `~/.ssh/id_ed25519`.
 
+`az` has to be version 2.73.0 or later: older ones cannot make an Azure Backup of this kind of VM
+(Trusted Launch, with a Standard policy;
+[Microsoft's list](https://learn.microsoft.com/en-us/azure/backup/backup-support-matrix-iaas)).
+`az version` shows yours, and `az upgrade` updates it.
+
 Run every command for your own computer in the directory of this repository:
 
 ```
@@ -108,7 +113,7 @@ ADMIN_SOURCE=<your address> bash deployment/openkat/provision/provision.sh
 It shows the subscription and what it will make, and asks. Type `yes` only when the
 subscription is the right one.
 
-- **Good:** it ends with `Done: everything exists.` and the public IP of the VM.
+- **Good:** it says `Done: everything exists.`, the public IP of the VM, and what comes next.
 - **Not good:** it says what went wrong. Solve that and run the same command again. It
   makes only what is missing, and never deletes or replaces anything.
 
@@ -147,6 +152,8 @@ jq . /opt/openkat/www/deploy-status.json
 - **Good:** three times `is a mountpoint`; a line with `lun0`; two timers, and
   `openkat-reconcile.timer` has a time under `LAST`; the hold file says
   `waiting for secrets`; the status says `"state": "held"`.
+- **The hold file starts with `used data disk`:** the disk is one of an earlier VM. Do not go on
+  with step 4, but with [The old disk on a new VM](#the-old-disk-on-a-new-vm).
 
 From another network, for example a phone with Wi-Fi off, neither of these may connect:
 `https://<address of the VM>/` in a browser, and SSH to that address.
@@ -163,7 +170,9 @@ prints when something is odd.
 - **Good:** `Done: OpenKAT's internal passwords are on the VM.` You never see them, and you
   do not need them.
 - **Not good:** the lines above the last one say why. When it says that you can safely
-  repeat the command, do that. When it says `STILL TO DO`, run the command it shows.
+  repeat the command, do that. When it says `STILL TO DO`, run the command it shows. When it
+  says that there is data that needs the old `.env`, see
+  [The old disk on a new VM](#the-old-disk-on-a-new-vm).
 
 Then let it start:
 
@@ -221,10 +230,16 @@ bash deployment/openkat/provision/cutover-dns.sh
 It shows the old and the new record and asks. It only creates: it never changes or deletes
 a record.
 
-- **Good:** `Done: the record exists.` The certificate follows by itself, usually within ten
-  minutes.
+- **Good:** `Done: the record exists.`
 
-Then:
+OpenKAT has asked for a certificate since step 4, in vain, and waits longer after each time, up to
+a day. So let it ask again now. On the VM:
+
+```
+sudo docker compose -p openkat restart caddy
+```
+
+Wait five minutes. Then, on your own computer:
 
 ```
 bash deployment/openkat/owner.sh check
@@ -233,7 +248,8 @@ bash deployment/openkat/owner.sh check
 - **Good:** `Done: every part is ok.` `none yet` for the nightly back-up is fine on the
   first day.
 - **Not good:** see [How is it doing?](#how-is-it-doing). `no valid certificate (yet)`
-  means: wait ten minutes.
+  means: do the restart above once more and wait five minutes. When it stays, this shows why, on
+  the VM: `sudo docker compose -p openkat logs --tail 50 caddy`.
 
 Do what the last lines of `check` say: open the site on a phone with Wi-Fi off. You may not
 get an answer.
@@ -375,6 +391,7 @@ See [The status is old](#the-status-is-old).
 | `the site was open and stopping it failed` or `may still be open` | [The site was open](#the-site-was-open), now. |
 | `cannot be read by the reconciler` | `compose.yml` has a form that the reconciler does not accept. See [What is refused](#what-is-refused). |
 | `would go back to an older` | See [What is refused](#what-is-refused). |
+| `used data disk` | [The old disk on a new VM](#the-old-disk-on-a-new-vm). Do not release the hold first. |
 | `would start other images than release` | A failed upgrade was not solved yet. [Recovering after an image change](#recovering-after-an-image-change). |
 | `pull of the images of release … failed` or `fetch of main … failed` | The registry or GitHub does not answer. Wait: it is tried again. |
 | `docker daemon not reachable` | On the VM: `sudo systemctl status docker`. See [The data disk is missing](#the-data-disk-is-missing). |
@@ -440,7 +457,7 @@ this repository) under the pending checks, until you tick them.
    `Avail` has to be more than that second number plus 15 GB for the new images.
 4. **It is not almost 03:00 UTC.** A deployment that is busy for more than 30 minutes at that
    time costs that night's back-up.
-5. **The reconciler is up to date.** `owner.sh check` says so.
+5. **The programs on the VM are up to date.** `owner.sh check` says so, behind `reconciler`.
 
 ### The upgrade
 
@@ -668,7 +685,9 @@ counts: see [Before you merge](#before-you-merge).
 4. Release the hold with `bash deployment/openkat/owner.sh release`. The reconciler looks
    again, and stops it again when it is still open.
 5. When `release` is refused because the site may still be open: wait for the next run. It
-   removes that note once it sees that the site is closed or stopped.
+   removes that note once it sees that the site is closed or stopped. When it is refused because
+   the data may have been changed by an upgrade, waiting does not help: follow
+   [Recovering after an image change](#recovering-after-an-image-change).
 
 ### The status is old
 
@@ -708,8 +727,8 @@ attached to `vm-openkat` as LUN 0. Attach it, and restart the VM with `sudo rebo
 
 ### Installing the reconciler again
 
-The reconciler never updates itself. `owner.sh check` says so when the VM has another version
-than `main`. On the VM:
+Nothing on the VM updates the reconciler, the back-up script or their timers. `owner.sh check`
+says so when one of them is not the one on `main`, and names the files. On the VM:
 
 ```
 cd ~ && rm -rf openkat-deploy
@@ -720,8 +739,8 @@ sudo sh openkat-deploy/deployment/openkat/reconciler/install.sh
 - **Good:** the last line starts with `installed;`. After three minutes `check` says `ok` for
   the reconciler.
 
-This also installs the back-up script. It switches both timers on again, also one that you had
-switched off; it says so.
+This installs all of them. It switches both timers on again, also one that you had switched off;
+it says so.
 
 ## Back-ups
 
@@ -732,7 +751,18 @@ switched off; it says so.
 | Azure Backup, of all disks | daily | the vault `rsv-openkat` | 30 days |
 
 The first two are on the same disk as the data. Only Azure Backup survives the loss of that
-disk. A nightly back-up holds all secrets: do not copy it to a place where others can read it.
+disk, and **Microsoft does not support it for a VM that runs Docker**
+([support matrix](https://learn.microsoft.com/en-us/azure/backup/backup-support-matrix-iaas),
+November 2026). The nightly back-ups on the disk are ordinary, finished files, so a restored disk
+may well be enough, but do not count on it before a restore has worked. Until then, copy a
+nightly back-up to your own computer now and then, to an encrypted disk:
+
+```
+(umask 077 && ssh openkatadmin@<address of the VM> sudo tar -C /opt/openkat/backups/nightly -cf - <date> > openkat-<date>.tar)
+```
+
+A nightly back-up holds all secrets and all findings: do not copy it to a place where others can
+read it.
 
 **By hand**, on the VM, and only like this. Never as `root`: files of `root` stop the
 reconciler.
@@ -770,7 +800,11 @@ The data disk stays when the VM is deleted. `provision.sh` gives it to a new VM 
 nothing. The secrets were on the old VM, so they have to come from a back-up.
 
 **Do not use `owner.sh send secrets`.** It would make new passwords, which do not fit the old
-data.
+data. It refuses when it finds that data.
+
+**Do not release the hold before step 4.** The new VM does not know that the data exists. When
+`main` has a newer version than the one that wrote the data, the VM starts that version on it. That
+can change the data for good, and **no snapshot is made first**.
 
 1. **After disk damage**, first make a copy of the disk, before anything else touches it:
 
@@ -778,8 +812,11 @@ data.
    az snapshot create --subscription "$SUBSCRIPTION" --resource-group rg-openkat --name snap-openkat-data --source disk-openkat-data
    ```
 
-2. Make the VM as in [Going live](#going-live), steps 2 and 3. The hold file says
-   `waiting for secrets`.
+2. Make the VM as in [Going live](#going-live), steps 2 and 3. `provision.sh` says that the disk
+   was there before, and the hold file starts with `used data disk`.
+
+   Does it say `waiting for secrets`? Then the disk was empty, and you can go on with step 4 of
+   Going live. That happens when `provision.sh` stopped after it made the disk.
 3. On the VM, put the secrets back from the newest back-up:
 
    ```
@@ -788,7 +825,10 @@ data.
    sudo install -o openkat -g openkat -m 0600 "$S/.env" /opt/openkat/.env
    ```
 
-4. The new VM does not know yet which version wrote the data. Compare that with `main`:
+   When there is no back-up in that directory, look whether there is any data:
+   `sudo docker volume ls -q | grep postgres-data`. When that prints nothing, OpenKAT never ran on
+   this disk: go on with step 4 of Going live. Else ask somebody who knows this repository.
+4. **Never skip this.** Compare the version that wrote the data with the one on `main`:
 
    ```
    sudo cat "$S/release"
@@ -797,13 +837,14 @@ data.
 
    - **The same:** `bash deployment/openkat/owner.sh release` on your own computer. OpenKAT
      starts on the old data.
-   - **Not the same:** do **not** release. The VM would upgrade without a snapshot. Do
+   - **Not the same, or one of them is empty or `null`:** do **not** release. The VM would
+     upgrade without a snapshot. Do
      [Recovering after an image change](#recovering-after-an-image-change) from step 1, with
      this back-up. You go back to that night.
 
 ### Azure Backup's copy
 
-Use this when the disk itself is lost or damaged. It was not tried yet.
+Use this when the disk itself is lost or damaged, and the VM still works. It was not tried yet.
 
 1. Set the hold file, on your own computer. Without it the VM installs what is on `main` as soon
    as it has the old data:
@@ -812,8 +853,8 @@ Use this when the disk itself is lost or damaged. It was not tried yet.
    bash deployment/openkat/owner.sh hold "restoring the disk"
    ```
 
-   Does the VM not work any more? Then this does not work either. Ask somebody who knows this
-   repository.
+   Does the VM not work any more, or is it gone? Then follow
+   [The VM and its disk are both lost](#the-vm-and-its-disk-are-both-lost) instead.
 2. In the Azure portal: vault `rsv-openkat`, back-up item `vm-openkat`, **Restore VM**, then
    **Restore disks** into `rg-openkat`. Choose a point of type file-system consistent.
 3. Stop the VM and change the data disk. Fill in the name of the restored data disk, the one
@@ -843,6 +884,77 @@ Use this when the disk itself is lost or damaged. It was not tried yet.
      back-up.
 5. `provision.sh` will say from now on that `disk-openkat-data` is not attached. Keep the old disk
    until everything works.
+
+### The VM and its disk are both lost
+
+**This was never tried.** The steps follow from the scripts and from the help of `az` 2.94. Read
+them all first, and stop when a step does not give what it says. You get the data disk back from
+the vault, give it the name that `provision.sh` looks for, and make a new VM around it. Everything
+is on your own computer.
+
+The vault keeps its copies when the VM is deleted. **Never choose "delete backup data" there**, and
+do not delete the resource group `rg-openkat`: the vault is in it.
+
+1. Look what is left:
+
+   ```
+   az vm list --subscription "$SUBSCRIPTION" --resource-group rg-openkat --query "[].name" --output tsv
+   az disk list --subscription "$SUBSCRIPTION" --resource-group rg-openkat --query "[].{name:name, GB:diskSizeGB, system:osType, made:timeCreated}" --output table
+   ```
+
+   - **`disk-openkat-data` is still there, and good:** do not go on. Delete only the VM, when it is
+     still there, and follow [The old disk on a new VM](#the-old-disk-on-a-new-vm).
+   - **`disk-openkat-data` is still there, and damaged:** its name has to become free. First make a
+     copy of it, and look that the copy exists. Only then delete the VM and that disk, in the Azure
+     portal:
+
+     ```
+     az snapshot create --subscription "$SUBSCRIPTION" --resource-group rg-openkat --name snap-openkat-damaged --source disk-openkat-data
+     ```
+
+   - **Neither is there:** go on.
+
+2. Choose a copy in the vault. Take the newest one from before the trouble, with the type
+   `FileSystemConsistent`, and keep its `name`:
+
+   ```
+   az backup recoverypoint list --subscription "$SUBSCRIPTION" --resource-group rg-openkat --vault-name rsv-openkat --container-name vm-openkat --item-name vm-openkat --backup-management-type AzureIaasVM --query "[].{name:name, time:properties.recoveryPointTime, type:properties.recoveryPointType}" --output table
+   ```
+
+3. Make a storage account. Azure needs one for the settings of the old VM. Think of a name of 3 to 24
+   small letters and digits that nobody in the world uses yet. Then restore the disks:
+
+   ```
+   az storage account create --subscription "$SUBSCRIPTION" --resource-group rg-openkat --name <name of the storage account> --location westeurope --sku Standard_LRS --min-tls-version TLS1_2 --allow-blob-public-access false
+   az backup restore restore-disks --subscription "$SUBSCRIPTION" --resource-group rg-openkat --vault-name rsv-openkat --container-name vm-openkat --item-name vm-openkat --rp-name <name of the copy> --storage-account <name of the storage account> --target-resource-group rg-openkat
+   ```
+
+   This can take hours. Look now and then, until it says `Completed`:
+
+   ```
+   az backup job list --subscription "$SUBSCRIPTION" --resource-group rg-openkat --vault-name rsv-openkat --operation Restore --query "[].{status:properties.status, started:properties.startTime}" --output table
+   ```
+
+4. Look for the restored data disk, with the second command of step 1. It has a name that Azure made,
+   128 GB, and nothing under `System`. The one with `Linux` is the old system disk: leave it.
+5. Azure cannot rename a disk. So make a snapshot of the restored one, and from that a disk with the
+   right name. The restored disk itself stays as it is:
+
+   ```
+   az snapshot create --subscription "$SUBSCRIPTION" --resource-group rg-openkat --name snap-openkat-restored --source <name of the restored disk>
+   az disk create --subscription "$SUBSCRIPTION" --resource-group rg-openkat --name disk-openkat-data --location westeurope --sku Premium_LRS --source snap-openkat-restored
+   ```
+
+6. Follow [The old disk on a new VM](#the-old-disk-on-a-new-vm) from step 2. `provision.sh` has to
+   say `with the data disk disk-openkat-data that is there already`. When it lists that disk under
+   `To be made now`, answer `no`: the disk has another name.
+7. Make a back-up in Azure and look at it, as in
+   [step 7 of Going live](#7-make-one-back-up-of-each-kind). The vault knew a VM with this name
+   already, and it is not known whether it goes on by itself. When it fails, look at the back-up item
+   in the portal. Choose there **Stop backup** with **Retain backup data**, and run `provision.sh`
+   again.
+8. When everything works for some days, delete in the portal what this made: the restored disks, the
+   snapshots and the storage account. They cost money.
 
 ## The restore test
 

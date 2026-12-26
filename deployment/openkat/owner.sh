@@ -674,7 +674,7 @@ fetch() { # fetch URL OUT: sets $code, and $why when it is not 200
           *) why="no connection: the VM or OpenKAT is down" ;;
         esac
         ;;
-      35 | 51 | 58 | 60) why="no valid certificate (yet). It comes some minutes after the DNS record" ;;
+      35 | 51 | 58 | 60) why="no valid certificate (yet). After the DNS record is made, Caddy has to be restarted on the VM: see the README" ;;
       *) why="no whole answer (curl error $rc)" ;;
     esac
   elif [ "${code#50}" != "$code" ]; then
@@ -683,7 +683,7 @@ fetch() { # fetch URL OUT: sets $code, and $why when it is not 200
 }
 
 check_status() {
-  local f=() state hold matches warning nightly nightly_at nightly_error age attempt attempt_at
+  local f=() state hold matches differs warning nightly nightly_at nightly_error age attempt attempt_at
   fetch "https://$SITE_HOST/deploy-status.json" "$tmp/status"
   if [ "$code" != 200 ]; then
     part FAILED "status page" "$why"
@@ -696,19 +696,20 @@ check_status() {
       | .state, .hold_reason, .reconciler.matches_repo, .warning, .last_nightly.result,
         .last_nightly.at, .last_nightly.error,
         (try (now - (.checked_at | fromdateiso8601) | floor) catch null),
-        .last_attempt.result, .last_attempt.at
+        .last_attempt.result, .last_attempt.at,
+        (try (.reconciler.differs | join(", ")) catch null)
       | text' "$tmp/status" >"$tmp/fields" 2>/dev/null; then
     part FAILED "status page" "answered, but not with a status that can be read"
     return 0
   fi
   mapfile -t f <"$tmp/fields"
-  if [ "${#f[@]}" -ne 10 ]; then
+  if [ "${#f[@]}" -ne 11 ]; then
     part FAILED "status page" "answered, but not with a status that can be read"
     return 0
   fi
   state=${f[0]} hold=${f[1]} matches=${f[2]} warning=${f[3]}
   nightly=${f[4]} nightly_at=${f[5]} nightly_error=${f[6]} age=${f[7]}
-  attempt=${f[8]} attempt_at=${f[9]}
+  attempt=${f[8]} attempt_at=${f[9]} differs=${f[10]}
 
   if [ -z "$age" ]; then
     part FAILED "last look by the VM" "the status does not say when it was written"
@@ -753,7 +754,7 @@ check_status() {
   if [ "$matches" = true ]; then
     part ok "reconciler" "the VM has the version of the repository"
   else
-    part FAILED "reconciler" "the VM does not have the version of the repository: install it again, see the README"
+    part FAILED "reconciler" "the VM does not have the version of the repository${differs:+ ($differs)}: install it again, see the README"
   fi
   if [ -z "$warning" ]; then part ok "warnings" "none"; else part FAILED "warnings" "$warning"; fi
   if [ -n "$nightly_error" ]; then

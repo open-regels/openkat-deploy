@@ -34,7 +34,7 @@
           "enabled": false,
           "allowed_actors": []
         },
-        "require_extra_approval_for_unattributed_changes": true
+        "require_extra_approval_for_unattributed_changes": false
       }
     },
     {

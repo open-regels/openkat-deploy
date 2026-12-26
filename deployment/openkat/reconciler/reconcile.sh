@@ -31,6 +31,8 @@
 #                                    the 128 GB disk that also holds the snapshots.
 #                                    The unit's time limit must be above the sum
 #   OKAT_INSTALLED_RECONCILER  /usr/local/lib/openkat/reconcile.sh
+#   OKAT_INSTALLED_BACKUP      /usr/local/lib/openkat/backup.sh
+#   OKAT_INSTALLED_UNITS       /etc/systemd/system  the directory of the four units
 #   OKAT_LOCK_WAIT             300  seconds retry and adopt wait for a busy run
 #
 # A release is the content of deployment/openkat/compose.yml,
@@ -53,8 +55,12 @@
 #
 # The status is served behind the IP restriction of the site. It carries only
 # text this script writes; the output of the commands it runs goes to stderr
-# (the journal), and any .env value that reaches a published string is replaced
-# by [redacted].
+# (the journal). In both any .env value is replaced by [redacted].
+#
+# reconciler.matches_repo in the status says whether everything that install.sh
+# installs (this script, the back-up script and the four units) is the same as in the
+# commit that was fetched, and reconciler.differs names what is not. A file that is
+# missing is not the same.
 #
 # A release is verified when every service of its compose.yml has a container,
 # every service with a health check is healthy, every other one is running, every
@@ -261,6 +267,8 @@ dump_timeout=${OKAT_DUMP_TIMEOUT:-1200}
 archive_timeout=${OKAT_ARCHIVE_TIMEOUT:-1800}
 lock_wait=${OKAT_LOCK_WAIT:-300}
 installed=${OKAT_INSTALLED_RECONCILER:-/usr/local/lib/openkat/reconcile.sh}
+installed_backup=${OKAT_INSTALLED_BACKUP:-/usr/local/lib/openkat/backup.sh}
+installed_units=${OKAT_INSTALLED_UNITS:-/etc/systemd/system}
 case $base_url in http://* | https://*) ;; *) usage ;; esac
 case $health_timeout in '' | *[!0-9]*) usage ;; esac
 case $verify_tries in '' | *[!0-9]*) usage ;; esac
@@ -350,7 +358,7 @@ leave() {
       echo "$closed" >&2
     fi
   fi
-  [ -s "$work/out" ] && cat "$work/out" >&2
+  show || echo "the output of the commands cannot be shown without the values in .env" >&2
   rm -rf "$work"
 }
 trap leave EXIT
@@ -378,6 +386,23 @@ secrets() {
   fi
 }
 
+# show: the raw output, with every value in .env replaced, the longest first, also a
+# line there that is no setting. Shows nothing, and fails, when that cannot be done.
+# As in ../backup/backup.sh.
+# shellcheck disable=SC2317,SC2329 # called by leave
+show() {
+  [ -s "$work/out" ] || return 0
+  if [ -e "$dir/.env" ]; then
+    [ -f "$dir/.env" ] && [ -r "$dir/.env" ] || return 1
+    sed 's/^[A-Za-z_][A-Za-z0-9_]*=//' "$dir/.env" | sed "s/^[\"']//; s/[\"']\$//" |
+      jq -R -s 'split("\n") | map(select(length >= 4)) | sort_by(-length)' >"$work/secrets" || return 1
+  else
+    echo '[]' >"$work/secrets" || return 1
+  fi
+  jq -R -s -j --slurpfile s "$work/secrets" \
+    'reduce $s[0][] as $x (.; split($x) | join("[redacted]"))' "$work/out" >&2
+}
+
 # jget <filter>: a value from state.json, empty when null.
 jget() { jq -r "($1) // empty" "$state_file"; }
 
@@ -400,22 +425,38 @@ bounded() {
   fi
 }
 
+# outdated <commit>: the files that install.sh installs whose installed copy is
+# missing, or is not the one of <commit>; one per line.
+outdated() {
+  for x in reconciler/reconcile.sh backup/backup.sh \
+    reconciler/openkat-reconcile.service reconciler/openkat-reconcile.timer \
+    backup/openkat-backup.service backup/openkat-backup.timer; do
+    case $x in
+    reconciler/reconcile.sh) y=$installed ;;
+    backup/backup.sh) y=$installed_backup ;;
+    *) y=$installed_units/${x##*/} ;;
+    esac
+    # -s: when git fails there is nothing to compare, which an empty file equals.
+    if ! [ -s "$y" ] ||
+      ! git -C "$repo" show "$1:deployment/openkat/$x" 2>/dev/null | cmp -s - "$y"; then
+      printf '%s\n' "${x##*/}"
+    fi
+  done
+}
+
 # write_status: the status from state.json, via a temp file and rename.
 # Nothing from .env goes in.
 write_status() {
   t=$(jget .target.commit)
   match=null
+  differs=""
   if [ -n "$t" ]; then
-    if git -C "$repo" show "$t:deployment/openkat/reconciler/reconcile.sh" >"$work/reconciler" 2>/dev/null &&
-      [ -f "$installed" ] && cmp -s "$work/reconciler" "$installed"; then
-      match=true
-    else
-      match=false
-    fi
+    differs=$(outdated "$t")
+    if [ -z "$differs" ]; then match=true; else match=false; fi
   fi
   reason=""
   [ -e "$hold" ] && reason=$(head -n 1 "$hold")
-  jq --arg at "$(now)" --arg w "$warning" --argjson m "$match" --arg h "$reason" \
+  jq --arg at "$(now)" --arg w "$warning" --argjson m "$match" --arg d "$differs" --arg h "$reason" \
     --argjson secrets "$(secrets)" '{
     checked_at: $at,
     state: (if .nightly_busy and .state == "running" then "broken" else .state end),
@@ -426,7 +467,8 @@ write_status() {
     last_attempt: .last_attempt,
     last_backup: .last_backup,
     last_nightly: .last_nightly,
-    reconciler: {commit: .target.commit, matches_repo: $m},
+    reconciler: {commit: .target.commit, matches_repo: $m,
+      differs: ($d | split("\n") | map(select(. != "")))},
     warning: ([(if $w == "" then empty else $w end),
       (if .nightly_busy then "OpenKAT is down: the services that the nightly back-up stopped are not all up again" else empty end),
       (if .last_nightly.error then "the nightly back-up of \(.last_nightly.at) (\(.last_nightly.result)): \(.last_nightly.error)" else empty end),
@@ -1519,6 +1561,8 @@ deploy() {
   # An upgrade that was killed after its `up`, and is healthy.
   is_up=no
   if [ "$1" = "$(jget .migration_risk.release)" ] && verify "$1"; then is_up=yes; fi
+  # Not after the pull, which has no time limit: finish stops it, and holds.
+  [ -z "$open_rel" ] || finish failed
   # Pull first: a registry that does not answer changes nothing.
   if [ "$is_up" = no ] && ! compose "$1" pull -q >>"$work/out" 2>&1; then
     warning="pull of the images of release $1 failed, retried next run (output in the journal)"

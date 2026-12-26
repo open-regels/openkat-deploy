@@ -3,11 +3,14 @@ name: Smoke test
 # Brings up the real stack of compose.yml once, with the real reconciler
 # (deployment/openkat/test/smoke.sh). Not a required check: with a paths filter most
 # pull requests have none, and a required check that does not report blocks the merge.
-# Look at it before merging a change of compose.yml.
+# Look at it before merging a change of one of the files below: those that it runs.
 on:
   pull_request:
     paths:
       - deployment/openkat/compose.yml
+      - deployment/openkat/Caddyfile
+      - deployment/openkat/reconciler/reconcile.sh
+      - deployment/openkat/vm/secrets.sh
       - deployment/openkat/test/smoke*
       - .github/workflows/smoke.yml
   workflow_dispatch:

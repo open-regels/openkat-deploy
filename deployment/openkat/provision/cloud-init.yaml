@@ -127,6 +127,13 @@ write_files:
       # Docker is there: they would start at once, and scan, without the owner.
       reused=
       if [ -d "$data/docker" ]; then reused=yes; fi
+      # Before install.sh, which keeps it. Without dockerd: once that is there, a new
+      # disk has this directory too.
+      hold=/opt/openkat/hold
+      if [ -n "$reused" ] && [ ! -x /usr/bin/dockerd ] && [ ! -s "$hold" ]; then
+        mkdir -p "${hold%/*}"
+        echo 'used data disk: do not send secrets, see the README, "The old disk on a new VM"' >"$hold"
+      fi
       if [ ! -x /usr/bin/dockerd ] && [ -n "$(ls -A "$data/docker/containers" 2>/dev/null)" ]; then
         aside=$data/docker-containers-$(date -u +%Y%m%dT%H%M%SZ)
         mv "$data/docker/containers" "$aside"

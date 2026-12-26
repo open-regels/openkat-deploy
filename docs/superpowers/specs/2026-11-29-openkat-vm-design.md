@@ -196,7 +196,7 @@ As on Operaton ACC, no password passes through SSH, a chat or a command's output
 | Command | What it does |
 |---|---|
 | `owner.sh generate <file>` | writes the superuser's password to a new file, mode 0600, and refuses a path inside a git repository |
-| `owner.sh send secrets` | runs `vm/secrets.sh` on the VM: it generates the internal credentials (Postgres, RabbitMQ, Bytes, the per-database logins, Django's `SECRET_KEY`) with `openssl rand -hex 25`, as OpenKAT's `make env` does, into `/opt/openkat/.env`. Nobody needs to know them, so they never leave the VM. Refuses to overwrite an existing file. |
+| `owner.sh send secrets` | runs `vm/secrets.sh` on the VM: it generates the internal credentials (Postgres, RabbitMQ, Bytes, the per-database logins, Django's `SECRET_KEY`) with `openssl rand -hex 25`, as OpenKAT's `make env` does, into `/opt/openkat/.env`. Nobody needs to know them, so they never leave the VM. Refuses to overwrite an existing file, and to make new ones when PostgreSQL's volume is there without that file, or when Docker does not say. |
 | `owner.sh send superuser <file>` | runs `vm/superuser.sh`, which creates the product owner's account non-interactively with the password from `<file>`, passed as a protected parameter |
 | `owner.sh hold "<reason>"` / `owner.sh release` | runs `vm/hold.sh`, which writes or removes the hold file (6.5) |
 | `owner.sh check` | from outside: the status file, and that the site answers only from the owner's address |
@@ -235,9 +235,10 @@ minute after boot and two minutes after each run. It keeps everything that copy 
   not help; it is never rolled back.
 - **The failed list, `retry <release>` and `adopt <release>`**, the lock that `retry` and
   `adopt` wait for, and the status file that carries only text the script writes, with any
-  `.env` value replaced by `[redacted]`.
-- **It never updates itself**; `install.sh` installs it, and the status reports whether the
-  installed copy matches the repository's.
+  `.env` value replaced by `[redacted]`, as in the journal.
+- **It never updates itself**; `install.sh` installs it, and the status reports whether what is
+  installed (this script, the back-up script and the four units) matches the repository's, and
+  names the files that do not.
 
 What differs from Operaton ACC:
 
@@ -246,7 +247,7 @@ What differs from Operaton ACC:
 | Branch | `acc` of `ronl-business-api` | `main` of `openkat-deploy` |
 | What a release covers | `compose.yml` | `compose.yml` and the Caddyfile (OpenKAT's Caddy is its own) |
 | Verification | both services healthy; `/engine-rest/version` without credentials answers 401 | every service healthy; Rocky's login page answers 200 on `127.0.0.1:8000` (`/api/v1/health` with `healthy: true`, from the first release that has it); Rocky's `rocky.version.__version__` equals the pinned version; each container runs the digest in `compose.yml` |
-| The guard against an open service | stops an engine that answers 200 without a login | a check that Rocky's login page asks for a login, and that `DEBUG` is off; on failure the stack is stopped and the hold file written. Exposure is also limited by the NSG. |
+| The guard against an open service | stops an engine that answers 200 without a login | a check that Rocky's login page asks for a login, and that `DEBUG` is off; on failure the stack is stopped and the hold file written, before anything that takes long, such as a pull. Exposure is also limited by the NSG. |
 | After a release with other OpenKAT images | — | loads `OOI_database_seed.json` in the Rocky container before verifying |
 | The snapshot | `pg_dump` of the `operaton` database | the whole stack stopped; `pg_dumpall` and `tar` of `xtdb-data` and `bytes-data` (6.6) |
 | Apply time limit | 180 seconds | 10 minutes: first starts and migrations are slow |
@@ -294,7 +295,9 @@ recent snapshots are kept, as on Operaton ACC. `/opt/openkat/backups` is on the 
   time and result.
 - **Off the VM:** Azure Backup protects the VM's disks daily, with 30 days' retention,
   configured by `provision.sh` from the product owner's `az` session. The VM holds no
-  Azure credential.
+  Azure credential. Microsoft lists VMs that run Docker as not supported for Azure Backup
+  (found during the build), so it only counts after a restore has worked; until then the
+  product owner also keeps a copy of a nightly back-up.
 - **Restore test:** before the deployment counts as done, one nightly back-up is restored
   onto a fresh VM, and OpenKAT there shows the organisation and its findings. The runbook
   in `README.md` describes the steps:
@@ -307,8 +310,8 @@ recent snapshots are kept, as on Operaton ACC. `/opt/openkat/backups` is on the 
      certificate and no DNS name. That counts as passing;
   5. the test resource group deleted afterwards.
 
-  Restoring Azure Backup's disk copy is described in the runbook but is not part of the
-  test.
+  Restoring Azure Backup's disk copy, also after the loss of the VM and its disk together, is
+  described in the runbook but is not part of the test, and was never tried.
 
 ### 6.8 Azure resources
 
@@ -332,7 +335,9 @@ reconciler, the back-up script and their units with `install.sh`; and enables bo
 It writes no secret. The scripts and units travel in one compressed archive, checked by
 its sha256, because they are too large for the custom data one by one.
 
-A data disk that already holds a file system is never formatted. Without the data disk the
+A data disk that already holds a file system is never formatted. A new VM with a disk that was
+used before gets a hold file that says so instead of "waiting for secrets", and `provision.sh`
+then points to the runbook, not to `send secrets`: new passwords do not fit the old data. Without the data disk the
 VM can be reached over SSH, but Docker, the reconciler and the back-up do not start. The VM
 does not reboot or update Docker by itself, because that could cut off an upgrade or a
 back-up; the runbook has a monthly maintenance step.
@@ -402,7 +407,8 @@ third-party services such as TriplyDB — is out of scope until a pull request t
    origin, so the tunnel ends at a small temporary Caddy that sets both. It runs on the
    stack's own network and is published on the VM's loopback address only. OpenKAT's own
    services can reach it there, as they can reach Rocky itself; the scanner containers cannot.
-5. `cutover-dns.sh`; Caddy requests the certificate.
+5. `cutover-dns.sh`; then Caddy is restarted by hand, so that it requests the certificate at
+   once: it has asked in vain since step 3, and waits up to a day between tries.
 6. `owner.sh check`; then one organisation, *IOU*, created in the UI.
 7. `SCOPE.md` confirmed (6.9); its hosts entered as objects with a clearance level, and
    nothing else.

@@ -221,6 +221,71 @@ assert c["ssh_pwauth"] is False' "$R"
   absent -E '^(apt-get|curl|docker)' "$STUB_DIR/boot.log"
 }
 
+# first_boot: the script of the first boot, with its paths under $BATS_TEST_TMPDIR,
+# up to the point where it installs packages: apt-get fails.
+first_boot() {
+  local bin=$BATS_TEST_TMPDIR/bin t=$BATS_TEST_TMPDIR
+  if [ ! -d "$bin" ]; then
+    render
+    mkdir -p "$bin" "$t/src"
+    printf '#!/bin/sh\necho "apt-get $*" >>"$STUB_DIR/boot.log"\nexit 1\n' >"$bin/apt-get"
+    printf '#!/bin/sh\necho 0\n' >"$bin/id"
+    printf '#!/bin/sh\nexit 0\n' >"$bin/mountpoint"
+    chmod 0755 "$bin"/*
+    file /usr/local/src/openkat/files.tar.xz >"$t/src/files.tar.xz"
+    file /usr/local/sbin/openkat-first-boot |
+      sed "s|/usr/local/src/openkat|$t/src|; s|/srv/openkat-data|$t/data|; s|/opt/openkat|$t/opt|g; s|/usr/bin/dockerd|$t/dockerd|g" >"$t/boot"
+  fi
+  rm -f "$STUB_DIR/boot.log"
+  PATH=$bin:$PATH run sh "$t/boot"
+  failed
+  grep -q '^apt-get' "$STUB_DIR/boot.log"
+}
+
+@test "the first boot with a disk that was used before holds with a reason of its own" {
+  local t=$BATS_TEST_TMPDIR
+  mkdir -p "$t/data/docker/containers/abc" "$t/opt"
+  first_boot
+  [ "$(cat "$t/opt/hold")" = 'used data disk: do not send secrets, see the README, "The old disk on a new VM"' ]
+  [ ! -e "$t/data/docker/containers" ]
+  # Run again after it stopped, also with Docker there: the reason stays.
+  first_boot
+  printf '#!/bin/sh\n' >"$t/dockerd"
+  chmod 0755 "$t/dockerd"
+  first_boot
+  grep -q '^used data disk' "$t/opt/hold"
+  # That of a person is not replaced.
+  rm "$t/dockerd"
+  echo 'a person' >"$t/opt/hold"
+  first_boot
+  [ "$(cat "$t/opt/hold")" = 'a person' ]
+  # install.sh leaves it too.
+  local x=$t/x bin=$t/bin2 c
+  mkdir -p "$x" "$bin" "$t/root/opt/openkat/backups"
+  echo 'used data disk' >"$t/root/opt/openkat/hold"
+  tar -xJf "$t/src/files.tar.xz" -C "$x" --no-same-owner
+  cp "$DIR"/reconciler/test/install-stubs/* "$bin/"
+  for c in docker jq git curl flock; do
+    printf '#!/bin/sh\nexit 1\n' >"$bin/$c"
+    chmod 0755 "$bin/$c"
+  done
+  OKAT_PREFIX=$t/root PATH=$bin:/usr/bin:/bin run sh "$x/reconciler/install.sh"
+  passed
+  [ "$(cat "$t/root/opt/openkat/hold")" = 'used data disk' ]
+}
+
+@test "a new disk is not taken for a used one, also when the first boot stopped after Docker was there" {
+  local t=$BATS_TEST_TMPDIR
+  mkdir -p "$t/data" "$t/opt"
+  first_boot
+  [ ! -e "$t/opt/hold" ]
+  mkdir -p "$t/data/docker/volumes"
+  printf '#!/bin/sh\n' >"$t/dockerd"
+  chmod 0755 "$t/dockerd"
+  first_boot
+  [ ! -e "$t/opt/hold" ]
+}
+
 # --- provision.sh: what it asks for
 
 @test "provision.sh refuses without SUBSCRIPTION or ADMIN_SOURCE" {
@@ -379,6 +444,29 @@ assert c["ssh_pwauth"] is False' "$R"
   passed
   [ "$(cat "$STUB_DIR/writes.log")" = "$(printf '%s\n' 'vm create vm-openkat' 'backup vault create rsv-openkat' 'backup protection enable-for-vm vm-openkat')" ]
   not_wrong
+  # This run cannot know that the disk is empty; the VM does, and both ways are named.
+  says 'sudo cat /opt/openkat/hold'
+  says '"The old disk on a new VM"'
+  says 'only when it says: waiting for secrets'
+}
+
+@test "the next step is to send the secrets only when this run made the data disk" {
+  run provision --yes
+  passed
+  says 'Next: deployment/openkat/owner.sh send secrets'
+  silent_on 'The old disk on a new VM'
+  # An old disk, and a run that stops after the VM is there: the one after it does not
+  # make the VM, and does not say anything else.
+  rm -r "$G/vm" "$G/protected"
+  edit "$G/disk/disk-openkat-data.json" '.managedBy = null'
+  echo 'ERROR: (Busy) try later' >"$STUB_DIR/fail_backup_protection_enable-for-vm"
+  run provision --yes
+  failed
+  rm "$STUB_DIR/fail_backup_protection_enable-for-vm"
+  run provision --yes
+  passed
+  silent_on 'Next: deployment/openkat/owner.sh send secrets'
+  says '"The old disk on a new VM"'
 }
 
 @test "when Azure cannot be read nothing is taken for missing" {
@@ -448,6 +536,9 @@ assert c["ssh_pwauth"] is False' "$R"
   run provision --yes
   passed
   says 'Its data stays: nothing is formatted'
+  silent_on 'Next: deployment/openkat/owner.sh send secrets'
+  says 'The data disk disk-openkat-data was there before this run'
+  says '"The old disk on a new VM"'
   [ "$(cat "$STUB_DIR/writes.log")" = "$(printf '%s\n' 'vm create vm-openkat' 'backup protection enable-for-vm vm-openkat')" ]
   [ "$(jq -r .mark "$G/disk/disk-openkat-data.json")" = 'the old disk' ]
 }
@@ -795,6 +886,7 @@ assert c["ssh_pwauth"] is False' "$R"
   [ "$(jq -c '.[] | select(.name == "openkat") | [.ARecords[0].ipv4Address, .TTL]' "$STUB_DIR/zone.json")" = '["203.0.113.77",300]' ]
   [ "$(jq length "$STUB_DIR/zone.json")" -eq 3 ]
   call 'network dns record-set a add-record' | grep -qF -- --if-none-match
+  says 'sudo docker compose -p openkat restart caddy'
   forget
   run cutover --yes
   passed

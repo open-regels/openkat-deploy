@@ -343,6 +343,63 @@ stub_owner() {
     [ ! -e "$ROOT/.env" ]
 }
 
+@test "secrets.sh makes no passwords for a PostgreSQL that has its own already" {
+    printf '%s\n' openkat_bytes-data openkat_postgres-data >"$LOG/output"
+    run vm secrets.sh
+    [ "$status" -eq 1 ]
+    no_done
+    [ ! -e "$ROOT/.env" ]
+    no_leftovers
+    [[ "$output" == *'openkat_postgres-data'*'Nothing written'*'"The old disk on a new VM"'* ]]
+    [ "$(printf '%s\n' "$output" | wc -l)" -eq 1 ]
+    # Nothing was made, not even in memory.
+    if grep -q '^openssl' "$ARGV"; then false; fi
+}
+
+@test "secrets.sh takes no other volume for that of PostgreSQL" {
+    printf '%s\n' okt_openkat_postgres-data openkat_postgres-data-old openkat_postgresXdata >"$LOG/output"
+    run vm secrets.sh
+    [ "$status" -eq 0 ]
+    [ "$(last_line)" = DONE ]
+    [ -s "$ROOT/.env" ]
+    # Only a question, and one that ends.
+    grep -qx 'timeout -k 10 60 docker volume ls -q' "$ARGV"
+}
+
+@test "secrets.sh writes nothing when docker does not answer, or is not there" {
+    echo 1 >"$LOG/rc"
+    echo 'Cannot connect to the Docker daemon' >"$LOG/output"
+    run vm secrets.sh
+    [ "$status" -eq 1 ]
+    no_done
+    [ ! -e "$ROOT/.env" ]
+    [[ "$output" == *'docker does not answer'*'Nothing written'* ]]
+    [ "$(printf '%s\n' "$output" | wc -l)" -eq 1 ]
+    # A list that breaks off is no answer either.
+    echo openkat_bytes-data >"$LOG/output"
+    run vm secrets.sh
+    [ "$status" -eq 1 ]
+    [ ! -e "$ROOT/.env" ]
+    rm "$BIN/docker"
+    # Without the PATH of this computer, which can have a docker.
+    PATH="$BIN:$WRAP" run sh "$VM/secrets.sh"
+    [ "$status" -eq 1 ]
+    no_done
+    [ ! -e "$ROOT/.env" ]
+    [[ "$output" == *'docker does not answer'* ]]
+}
+
+@test "secrets.sh asks docker nothing when .env exists" {
+    run vm secrets.sh
+    [ "$status" -eq 0 ]
+    echo 1 >"$LOG/rc"
+    : >"$ARGV"
+    run vm secrets.sh
+    [ "$status" -eq 0 ]
+    [ "$(last_line)" = DONE ]
+    if grep -q docker "$ARGV"; then false; fi
+}
+
 @test "secrets.sh refuses without /opt/openkat" {
     rmdir "$ROOT"
     run vm secrets.sh

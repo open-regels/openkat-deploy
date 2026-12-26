@@ -2,7 +2,8 @@
 # Installs or updates the reconciler and the nightly back-up of OpenKAT on
 # vm-openkat. cloud-init runs it on the first boot; a person runs it again, with
 # sudo from a checkout of this repository, to update the installed copies
-# (deploy-status.json says when the reconciler is behind the one in main).
+# (deploy-status.json says when one of them is not the one in main, and which:
+# a file that is added here also has to be added to outdated in reconcile.sh).
 # A copy of Operaton ACC's install.sh (ronl-business-api,
 # deployment/operaton-acc/reconciler/install.sh). Design:
 # docs/superpowers/specs/2026-11-29-openkat-vm-design.md, 6.5, 6.7 and 6.8.
@@ -22,7 +23,8 @@
 #
 # Without .env (or with an empty one) it writes the hold file, "waiting for
 # secrets", so no run deploys. It never replaces or removes a hold file: that is
-# for a person, also once .env is there.
+# for a person, also once .env is there. The first boot writes one of its own before
+# this when the data disk was used before (../provision/cloud-init.yaml).
 #
 # It refuses a .env or hold file that is a symlink: what it does to them would
 # reach what they point at. A timer that a person disabled is enabled again, and
