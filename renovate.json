@@ -1,0 +1,47 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests",
+    "docker:pinDigests"
+  ],
+  "minimumReleaseAge": "14 days",
+  "prConcurrentLimit": 2,
+  "internalChecksFilter": "strict",
+  "vulnerabilityAlerts": {
+    "minimumReleaseAge": null,
+    "labels": ["security"],
+    "dependencyDashboardApproval": false
+  },
+  "packageRules": [
+    {
+      "description": "Runner image majors move deliberately, in one pull request for all workflows.",
+      "matchManagers": ["github-actions"],
+      "matchDepNames": ["ubuntu"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    },
+    {
+      "description": "Major updates wait in the Dependency Dashboard until someone approves them.",
+      "matchUpdateTypes": ["major"],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "The five OpenKAT images are one release and always move together.",
+      "matchPackageNames": ["docker.underdark.nl/librekat/openkat-*"],
+      "groupName": "OpenKAT",
+      "minimumReleaseAge": "14 days"
+    },
+    {
+      "description": "A minor or major version of OpenKAT, PostgreSQL or XTDB can migrate the data, and going back means restoring a snapshot. A person makes that pull request by hand, with whatever the release changed in OpenKAT's compose file (design 6.5). Renovate only proposes digests and patches.",
+      "matchPackageNames": [
+        "docker.underdark.nl/librekat/openkat-*",
+        "docker.underdark.nl/librekat/xtdb-http-multinode",
+        "postgres"
+      ],
+      "matchUpdateTypes": ["major", "minor"],
+      "minimumReleaseAge": "14 days",
+      "enabled": false
+    }
+  ]
+}

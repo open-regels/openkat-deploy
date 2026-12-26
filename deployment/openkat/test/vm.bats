@@ -470,6 +470,21 @@ DONE" ]
     [[ "$output" == *"name [redacted], [redacted], password [redacted]"* ]]
 }
 
+@test "superuser.sh leaves no part of a name that holds the address, or the other way round" {
+    running
+    EMAIL=owner@example.invalid
+    NAME='Secretive owner@example.invalid Person'
+    printf '%s\n' "made $NAME" "for $EMAIL" >"$LOG/output"
+    echo 1 >"$LOG/rc"
+    run superuser
+    [ "$status" -ne 0 ]
+    [ "${lines[0]}" = 'made [redacted]' ] || { echo "$output"; return 1; }
+    [ "${lines[1]}" = 'for [redacted]' ]
+    NAME=Owner
+    run superuser
+    [ "${lines[1]}" = 'for [redacted]' ] || { echo "$output"; return 1; }
+}
+
 # A name that is part of the word "redacted" must not loop.
 @test "superuser.sh redacts a name that is part of the replacement" {
     running
@@ -484,11 +499,15 @@ DONE" ]
 @test "superuser.sh says after a time-out that the account may exist" {
     running
     local code
+    # Cut off in the middle of the password: half a value is not recognised.
+    printf 'started\npassword %s' "${PW:0:12}" >"$LOG/output"
     for code in 124 137; do
         echo "$code" >"$LOG/rc"
         run superuser
         [ "$status" -ne 0 ]
         no_done
+        [ "${#lines[@]}" -eq 1 ] || { echo "$output"; return 1; }
+        [[ "$output" != *"${PW:0:12}"* && "$output" != *started* ]]
         [[ "$output" == *"may exist"* ]] || { echo "$output"; return 1; }
     done
 }

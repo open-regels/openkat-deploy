@@ -562,6 +562,7 @@ no_value_shown() {
   passed
   silent_on "$rest"
   says 'the end'
+  says 'the start may be missing'
   # Short output is whole: nothing is dropped.
   printf 'first\nDONE\n' >"$STUB_DIR/vm.stdout"
   run owner send superuser "$F"
@@ -629,6 +630,7 @@ no_value_shown() {
   failed
   says 'the account of ***'
   says 'did succeed after all'
+  says 'Next: sign in with the e-mail address and password'
   no_value_shown
   no_run_command_left
   rm "$STUB_DIR"/n_*
@@ -638,7 +640,25 @@ no_value_shown() {
   says 'something is wrong'
   says 'did NOT succeed'
   silent_on 'after all'
+  silent_on 'Next:'
   no_run_command_left
+}
+
+@test "each step that ends just after the time limit names the next step" {
+  export OKAT_POLL_LIMIT=0
+  late() { # late TEXT ARGS...: that step, and what it has to say
+    local text=$1
+    shift
+    rm -f "$STUB_DIR"/n_*
+    printf '%s\n' 'Running|Succeeded' 'Succeeded|Succeeded' >"$STUB_DIR/states"
+    run owner "$@"
+    failed || return 1
+    says 'did succeed after all' || return 1
+    says "$text" || return 1
+  }
+  late 'owner.sh release' send secrets
+  late 'when they may go on:' hold 'an upgrade'
+  late 'owner.sh generate <file>' release
 }
 
 @test "a run command that Azure could not start is a failure, and is deleted" {
@@ -900,6 +920,12 @@ one_failure() { # one_failure LABEL TEXT
     says README
     silent_on 'Normal for a while'
   done
+  # The warnings line can be empty: then this is all there is.
+  write_status '.state = "failed" | .last_attempt = {release: "r", result: "restored", at: "2026-01-02T03:04:05Z", error: "x"}'
+  one_failure state 'needs attention now'
+  says 'The last attempt: restored, 2026-01-02T03:04:05Z'
+  hint failed 'needs attention now'
+  silent_on 'The last attempt:'
   hint broken 'OpenKAT is down, or'
   hint held 'Nothing is deployed'
   says 'may be stopped'

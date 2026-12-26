@@ -303,8 +303,8 @@ recent snapshots are kept, as on Operaton ACC. `/opt/openkat/backups` is on the 
   2. one nightly directory copied across from the product owner's machine;
   3. the restore run with the **scheduler, boefje and normalizer services left stopped**,
      so the test VM never scans IOU from a second address;
-  4. checked through an SSH tunnel to `127.0.0.1:8000`; the test VM gets no certificate
-     and no DNS name. That counts as passing;
+  4. checked through an SSH tunnel to the helper of 6.11 step 4; the test VM gets no
+     certificate and no DNS name. That counts as passing;
   5. the test resource group deleted afterwards.
 
   Restoring Azure Backup's disk copy is described in the runbook but is not part of the
@@ -350,8 +350,19 @@ Expected cost: about €140 a month for the VM, €20 for the disk, plus the vau
 
 `SCOPE.md` lists the hosts to scan, with the component each belongs to and what it runs
 on. It is changed only through a pull request that says why. OpenKAT itself cannot limit
-outbound scans to a domain, so the scope is procedural: OpenKAT only scans objects that
-have been given a clearance level, and only listed hosts get one.
+outbound scans to a domain, so the scope is procedural: only a listed host is given a
+clearance level by hand.
+
+**OpenKAT passes a level on by itself** (found during the build, on v1.23.0). A host at
+L1 gives L1 to its address, its DNS zone, every other known host in that zone, and the
+zone's name servers with their addresses and zone, which can be a third party's. A host
+at L2 also gives **its address** L2, and the port scans work on the address, which
+Static Web Apps, App Service and the Application Gateways share with other sites.
+Therefore, until the product owner decides otherwise in a pull request: L1 for hosts on
+a shared address, and at most L2 for the CPRMV VMs. L1 looks things up in DNS and public
+registers, so the shared hosts are examined less deeply than was intended. One L1 plugin
+contacts its target: `adr-validator` requests the URL of a `RESTAPI` object, which gets
+no level from a host.
 
 **The first scope is the primary IOU components**, decided by the product owner on
 25 December 2026. Their hosts are confirmed and listed during the build: for each, the
@@ -364,7 +375,7 @@ C1427, and the product owner confirms the list before any host gets a clearance 
 | Linked Data Explorer | `linkeddata`, `acc.linkeddata` (Static Web Apps); `backend.linkeddata`, `acc.backend.linkeddata` (App Service) |
 | RONL Business API | `mijn`, `acc.mijn` (Static Web Apps); `api`, `acc.api` (App Service) |
 | CPRMV | `cprmv`, `acc.cprmv`, `cprmv.open-rules.eu` (VMs) |
-| Norm Editor | in its own zone `norm-editor.open-regels.nl` (resource group `regels-general-rg`): the apex and `www` (Application Gateway `regels-appgw-pip` in `regels-production-rg`), `acc` (the one in `regels-acceptance-rg`), 25 December 2026. The gateways may front other sites, so the Norm Editor is scanned by host name, not by address. |
+| Norm Editor | in its own zone `norm-editor.open-regels.nl` (resource group `regels-general-rg`): the apex and `www` (Application Gateway `regels-appgw-pip` in `regels-production-rg`), `acc` (the one in `regels-acceptance-rg`), 25 December 2026. The gateways may front other sites, so the Norm Editor stays at L1. |
 
 Everything else — the other IOU hosts in the subscription, hosts at other providers,
 third-party services such as TriplyDB — is out of scope until a pull request to
@@ -386,8 +397,11 @@ third-party services such as TriplyDB — is out of scope until a pull request t
 2. `provision.sh`: the VM starts with the reconciler installed and the hold file in place.
 3. `owner.sh send secrets`, then `owner.sh release`: the stack starts, reachable from the
    owner's address only, and without a certificate until step 5.
-4. `owner.sh generate`, then `owner.sh send superuser`; through an SSH tunnel to
-   `127.0.0.1:8000`, the first sign-in sets up two-factor authentication.
+4. `owner.sh generate`, then `owner.sh send superuser`; through an SSH tunnel, the first
+   sign-in sets up two-factor authentication. Rocky only accepts its public host name and
+   origin, so the tunnel ends at a small temporary Caddy that sets both. It runs on the
+   stack's own network and is published on the VM's loopback address only. OpenKAT's own
+   services can reach it there, as they can reach Rocky itself; the scanner containers cannot.
 5. `cutover-dns.sh`; Caddy requests the certificate.
 6. `owner.sh check`; then one organisation, *IOU*, created in the UI.
 7. `SCOPE.md` confirmed (6.9); its hosts entered as objects with a clearance level, and

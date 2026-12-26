@@ -1,0 +1,17 @@
+#!/bin/sh
+# Stands before docker on the PATH of reconcile.sh in test/smoke.sh: its compose
+# commands get the project of the test and the override; any other command that names
+# openkat is refused, so nothing of a real OpenKAT can be reached.
+set -eu
+if [ "${1:-} ${2:-} ${3:-} ${4:-}" = "compose -p openkat -f" ]; then
+  file=$5
+  shift 5
+  exec "$SMOKE_DOCKER" compose -p "$SMOKE_PROJECT" -f "$file" -f "$SMOKE_WORK/override.yml" "$@"
+fi
+case " $* " in
+*" compose "* | *" openkat"*)
+  echo "smoke test: refused: docker $*" >&2
+  exit 1
+  ;;
+esac
+exec "$SMOKE_DOCKER" "$@"

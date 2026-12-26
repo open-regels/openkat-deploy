@@ -1,0 +1,57 @@
+name: Kill sweep
+
+# Kills the reconciler and the nightly back-up before every command they run, and
+# checks that OpenKAT comes back. It takes long, so it is not part of `test`, and it
+# is not a required check: with a paths filter most pull requests have none, and a
+# required check that does not report blocks the merge.
+on:
+  pull_request:
+    paths:
+      - deployment/openkat/reconciler/reconcile.sh
+      - deployment/openkat/backup/backup.sh
+      # The sweeps, and the stubs they run against.
+      - deployment/openkat/*/test/kill-sweep.bats
+      - deployment/openkat/*/test/kill-sweep/**
+      - deployment/openkat/reconciler/test/stubs/**
+      - .github/workflows/kill-sweep.yml
+  schedule:
+    - cron: '17 1 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kill-sweep-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  kill-sweep:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out bats-core
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bats-core/bats-core
+          ref: eb7f42f8d608ac693d7a4b67474f6714ea68cfc5 # v1.14.0
+          # The action only accepts a path inside the workspace.
+          path: bats-core
+          persist-credentials: false
+      - name: Install bats
+        run: |
+          ./bats-core/install.sh "$RUNNER_TEMP/bats"
+          echo "$RUNNER_TEMP/bats/bin" >> "$GITHUB_PATH"
+      - name: Kill sweeps
+        env:
+          # Points at the same time, inside each sweep.
+          KILL_SWEEP_JOBS: '4'
+        run: |
+          bash deployment/openkat/test/run-bats.sh \
+            deployment/openkat/reconciler/test/kill-sweep.bats \
+            deployment/openkat/backup/test/kill-sweep.bats

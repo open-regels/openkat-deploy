@@ -62,6 +62,7 @@ last=        # the last line of that output
 left=        # a run command that could not be deleted
 state=       # what Azure says of it: the script,
 provision=   # and the run command itself
+after=:      # says what comes after this step, once its script has succeeded
 declare -A VALUE=()
 masks=() # what is never shown, the longest first
 
@@ -162,7 +163,7 @@ mask() {
 # the middle of a value, and half a value is not masked: then not the first line.
 whole_lines() {
   if [ "$(stat -c %s -- "$1")" -ge 3500 ]; then
-    printf '%s\n' "(the start is missing: Azure keeps the last part only)"
+    printf '%s\n' "(the start may be missing: Azure keeps the last part only)"
     sed 1d "$1"
   else
     cat "$1"
@@ -427,6 +428,7 @@ remove_run() {
       warn "its output could not be read, so the result is not known. You can safely repeat the command."
     elif [ "$last" = DONE ]; then
       warn "it did succeed after all: you need not repeat the command."
+      "$after" >&2
     else
       warn "it did NOT succeed on the VM (Azure says: $state). The lines above say why."
     fi
@@ -582,7 +584,11 @@ run_on_vm() {
 # --- the steps
 
 send_secrets() {
+  after=after_secrets
   run_on_vm secrets || exit 1
+  "$after"
+}
+after_secrets() {
   say "Done: OpenKAT's internal passwords are on the VM."
   say "Next, the first time: $me release"
 }
@@ -590,7 +596,11 @@ send_secrets() {
 send_superuser() {
   resolve_file "$1"
   load_account
+  after=after_superuser
   run_on_vm superuser SUPERUSER_EMAIL SUPERUSER_NAME SUPERUSER_PASSWORD || exit 1
+  "$after"
+}
+after_superuser() {
   say "Done: your OpenKAT account exists."
   say "Next: sign in with the e-mail address and password from $file, and set up"
   say "two-factor authentication. The README says how to reach the site before it has its"
@@ -608,7 +618,11 @@ hold() {
   printf '%s' "$reason" | is_utf8 ||
     die "the reason holds characters in another encoding than UTF-8. Write it without special letters. Nothing changed."
   VALUE=([HOLD_ACTION]=hold [HOLD_REASON]=$reason)
+  after=after_hold
   run_on_vm hold HOLD_ACTION HOLD_REASON || exit 1
+  "$after"
+}
+after_hold() {
   say "Done: deployments are paused. OpenKAT itself keeps running."
   say "Next, when they may go on: $me release"
 }
@@ -620,6 +634,7 @@ release() { # release [--force]
     VALUE[HOLD_FORCE]=yes
     names+=(HOLD_FORCE)
   fi
+  after=after_release
   if ! run_on_vm hold "${names[@]}"; then
     # What vm/hold.sh says when it wants HOLD_FORCE=yes.
     if [ $# -eq 0 ] && grep -qF 'HOLD_FORCE=yes removes it' "$tmp/stderr" "$tmp/stdout"; then
@@ -629,6 +644,9 @@ release() { # release [--force]
     fi
     exit 1
   fi
+  "$after"
+}
+after_release() {
   say "Done: deployments go on. The VM looks for work every two minutes; a first start or an"
   say "upgrade takes much longer."
   say "Next, the first time: $me generate <file>. Otherwise, in a while: $me check"
@@ -665,7 +683,7 @@ fetch() { # fetch URL OUT: sets $code, and $why when it is not 200
 }
 
 check_status() {
-  local f=() state hold matches warning nightly nightly_at nightly_error age
+  local f=() state hold matches warning nightly nightly_at nightly_error age attempt attempt_at
   fetch "https://$SITE_HOST/deploy-status.json" "$tmp/status"
   if [ "$code" != 200 ]; then
     part FAILED "status page" "$why"
@@ -677,18 +695,20 @@ check_status() {
       if type != "object" then error("no object") else . end
       | .state, .hold_reason, .reconciler.matches_repo, .warning, .last_nightly.result,
         .last_nightly.at, .last_nightly.error,
-        (try (now - (.checked_at | fromdateiso8601) | floor) catch null)
+        (try (now - (.checked_at | fromdateiso8601) | floor) catch null),
+        .last_attempt.result, .last_attempt.at
       | text' "$tmp/status" >"$tmp/fields" 2>/dev/null; then
     part FAILED "status page" "answered, but not with a status that can be read"
     return 0
   fi
   mapfile -t f <"$tmp/fields"
-  if [ "${#f[@]}" -ne 8 ]; then
+  if [ "${#f[@]}" -ne 10 ]; then
     part FAILED "status page" "answered, but not with a status that can be read"
     return 0
   fi
   state=${f[0]} hold=${f[1]} matches=${f[2]} warning=${f[3]}
   nightly=${f[4]} nightly_at=${f[5]} nightly_error=${f[6]} age=${f[7]}
+  attempt=${f[8]} attempt_at=${f[9]}
 
   if [ -z "$age" ]; then
     part FAILED "last look by the VM" "the status does not say when it was written"
@@ -716,6 +736,7 @@ check_status() {
       ;;
     failed)
       part FAILED "state" "failed${hold:+ (on hold: $hold)}"
+      if [ -n "$attempt" ]; then say "        The last attempt: $attempt, $attempt_at."; fi
       say "        This needs attention now: a deployment or a repair did not work. OpenKAT may still run"
       say "        an older version, or be down. See the warnings line and the README."
       ;;

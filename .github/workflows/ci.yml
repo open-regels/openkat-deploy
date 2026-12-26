@@ -1,0 +1,88 @@
+name: CI
+
+# Checks the scripts, the site and the first boot. It deploys nothing: the VM keeps
+# itself in step with main. No branches or paths filter on pull_request: `test` is a
+# required check, and a pull request that matched no trigger would carry no check at
+# all. Renaming the job means updating the ruleset (.github/rulesets/main.json).
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One group per ref. A newer push to a pull request replaces the run before it.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    # Expected: about fifteen minutes. reconcile.bats alone takes ten serially.
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out bats-core
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bats-core/bats-core
+          ref: eb7f42f8d608ac693d7a4b67474f6714ea68cfc5 # v1.14.0
+          # The action only accepts a path inside the workspace.
+          path: bats-core
+          persist-credentials: false
+      - name: Install the test tools
+        # From Ubuntu's archive, not pinned: cloud-init is the one the VM has, and
+        # brings python3-yaml. The other programs are on the runner image.
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cloud-init python3-yaml xz-utils openssh-client
+          ./bats-core/install.sh "$RUNNER_TEMP/bats"
+          echo "$RUNNER_TEMP/bats/bin" >> "$GITHUB_PATH"
+      - name: Shellcheck
+        # The version is whatever the ubuntu-24.04 image ships; it is not pinned.
+        # git ls-files covers scripts added later without editing this workflow. The
+        # stubs have no extension: every file in the repository with a shebang of sh
+        # or bash counts. bats files are not checked; bats runs them. SC2015 is left
+        # out: the 0.9.0 of the image gives it for `[ a ] && [ b ] || c`, which later
+        # versions accept.
+        run: |
+          { git ls-files -z -- '*.sh'; git grep -zlE '^#!/(usr/)?bin/(env )?(ba)?sh' -- ':!*.bats' ':!*.yaml' ':!*.yml' ':!*.md'; } |
+            sort -zu | xargs -0 shellcheck --exclude=SC2015
+      - name: security.txt is valid for 60 more days
+        run: sh deployment/openkat/test/security-txt.sh
+      - name: Validate the Caddyfile
+        # With the image that compose.yml pins.
+        run: |
+          image=$(grep -oE 'caddy:[^ ]+@sha256:[0-9a-f]{64}' deployment/openkat/compose.yml)
+          docker run --rm -v "$PWD/deployment/openkat/Caddyfile:/etc/caddy/Caddyfile:ro" "$image" \
+            caddy validate --config /etc/caddy/Caddyfile
+      - name: Validate the cloud-init of the VM
+        run: |
+          bash deployment/openkat/provision/provision.sh --render "$RUNNER_TEMP/cloud-init.yaml"
+          cloud-init schema --config-file "$RUNNER_TEMP/cloud-init.yaml"
+      - name: Prepare git for the tests
+        # They commit in temporary repositories.
+        run: |
+          git config --global user.email ci@example.invalid
+          git config --global user.name ci
+      - name: Reconciler tests, in parts
+        # run-bats.sh fails when fewer tests ran than the file has.
+        run: bash deployment/openkat/test/run-bats.sh -j 4 deployment/openkat/reconciler/test/reconcile.bats
+      - name: Other tests
+        # Every other .bats file, also one added later. Not the kill sweeps, which
+        # have a workflow of their own (kill-sweep.yml).
+        run: |
+          mapfile -t files < <(git ls-files -- '*.bats' ':!*/kill-sweep.bats' ':!*/reconcile.bats')
+          bash deployment/openkat/test/run-bats.sh "${files[@]}"
+      - name: The scripts for the VM, as root
+        # There they run as root, and only root can give a file another owner.
+        run: |
+          sudo env "PATH=$PATH" bash deployment/openkat/test/run-bats.sh deployment/openkat/test/vm.bats

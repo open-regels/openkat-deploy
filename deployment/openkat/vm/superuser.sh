@@ -20,8 +20,9 @@
 # variable. Azure keeps the output, and Rocky logs the address of the account it
 # makes: on success only a line of this script's own is printed; on failure the
 # last lines of the command, with the password, the e-mail address and the name
-# replaced, the last two in any case (Rocky lower-cases the address). Ends with
-# the line DONE on success only.
+# replaced, the last two in any case (Rocky lower-cases the address). After a
+# time-out nothing of the command: it may end halfway a value, which would not be
+# recognised. Ends with the line DONE on success only.
 #
 # With --noinput Django does not apply Rocky's password rules (12 characters at
 # least), hence the check here. An account that exists is not changed.
@@ -126,9 +127,14 @@ if [ "$rc" -eq 0 ]; then
   exit 0
 fi
 
+case $rc in
+124 | 137) die "createsuperuser did not finish in time (exit $rc): the account may exist. Try to sign in before you run this again" ;;
+esac
+
 # Replaced before anything is cut off, which could leave half of a value. awk
 # reads the values from the environment: an argument would show in `ps`. Built up
-# from left to right, so a value that is part of "[redacted]" does not loop.
+# from left to right, so a value that is part of "[redacted]" does not loop. The
+# longer of address and name goes first: it may hold the other.
 # run-command returns the last 4 KB only.
 printf '%s\n' "$out" | secret="$password" address="$email" full_name="$name" awk '
   function hide(line, s, any_case,    before, at) {
@@ -140,16 +146,14 @@ printf '%s\n' "$out" | secret="$password" address="$email" full_name="$name" awk
     }
     return before line
   }
-  {
-    line = hide($0, ENVIRON["secret"], 0)
-    line = hide(line, ENVIRON["address"], 1)
-    print hide(line, ENVIRON["full_name"], 1)
-  }' | tail -n 15 | tail -c 2000
+  BEGIN {
+    first = ENVIRON["address"]
+    second = ENVIRON["full_name"]
+    if (length(second) > length(first)) { first = second; second = ENVIRON["address"] }
+  }
+  { print hide(hide(hide($0, ENVIRON["secret"], 0), first, 1), second, 1) }' | tail -n 15 | tail -c 2000
 
 case $out in
 *"That email is already taken"*) die "a user with this e-mail address already exists: nothing changed" ;;
-esac
-case $rc in
-124 | 137) die "createsuperuser did not finish in time (exit $rc): the account may exist. Try to sign in before you run this again" ;;
 esac
 die "createsuperuser failed (exit $rc)"
