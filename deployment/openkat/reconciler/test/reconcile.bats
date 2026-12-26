@@ -958,6 +958,43 @@ p=$PPID; [ "$(ps -o comm= -p $p)" != timeout ] || p=$(ps -o ppid= -p $p); kill -
   [ "$status" -eq 137 ]
 }
 
+# stopped_twice: a run that is told to stop when it asks for the daemon, and once
+# more when its exit trap stops the services.
+stopped_twice() {
+  mkdir -p "$BATS_TEST_TMPDIR/kill"
+  # The parent is the script, or `timeout` in between.
+  printf '#!/bin/sh\ncase " $* " in " info "|*" stop "*)\np=$PPID; [ "$(ps -o comm= -p $p)" != timeout ] || p=$(ps -o ppid= -p $p); kill -TERM $p ;; esac\nexec "%s" "$@"\n' \
+    "$SRC/test/stubs/docker" >"$BATS_TEST_TMPDIR/kill/docker"
+  chmod +x "$BATS_TEST_TMPDIR/kill/docker"
+  PATH="$BATS_TEST_TMPDIR/kill:$PATH" run reconcile
+}
+
+@test "a second signal does not break off the exit trap that stops an open site" {
+  deploy first
+  echo 200 >"$STUB_DIR/crisis_status"
+  clear_calls
+  stopped_twice
+  [ "$status" -eq 1 ]
+  [ "$(calls | grep -c '^docker compose .* stop ')" -eq 1 ]
+  [[ "$output" == *"the site was open and has been stopped"* ]]
+  grep -q 'the site was open and has been stopped' "$OKAT_ROOT/hold"
+  [ -z "$(find "$OKAT_ROOT" -maxdepth 1 -name '.run.*')" ]
+}
+
+@test "an empty new state.json never takes the place of the old one" {
+  deploy first
+  mkdir -p "$BATS_TEST_TMPDIR/empty"
+  # A jq that says it succeeded, and wrote nothing, when the target is recorded.
+  printf '#!/bin/sh\ncase "$*" in *".target = {release"*) exit 0 ;; esac\nexec "%s" "$@"\n' \
+    "$(command -v jq)" >"$BATS_TEST_TMPDIR/empty/jq"
+  chmod +x "$BATS_TEST_TMPDIR/empty/jq"
+  PATH="$BATS_TEST_TMPDIR/empty:$PATH" run reconcile
+  [ "$status" -ne 0 ]
+  [ -s "$OKAT_ROOT/state.json" ]
+  [ "$(state .ever_ran)" = true ]
+  [ "$(state .running.release)" = "$REL" ]
+}
+
 # all_up: nothing of the stack is stopped.
 all_up() { [ -z "$(find "$STUB_DIR" -name 'stopped_*')" ]; }
 

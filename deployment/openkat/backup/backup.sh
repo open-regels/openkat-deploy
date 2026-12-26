@@ -122,10 +122,10 @@ fail() {
 jget() { jq -r "($1) // empty" "$state_file"; }
 
 # jset [jq options] <filter>: update state.json atomically; left as it is when jq
-# cannot write the new one (a full disk).
+# cannot write the new one (a full disk), or the new one is empty.
 jset() {
   jq "$@" "$state_file" >"$state_file.tmp" 2>>"$work/out" &&
-    chmod 0644 "$state_file.tmp" && mv -f "$state_file.tmp" "$state_file"
+    [ -s "$state_file.tmp" ] && chmod 0644 "$state_file.tmp" && mv -f "$state_file.tmp" "$state_file"
 }
 
 # bounded <seconds> <command...>: killed when it does not end within 10 seconds
@@ -207,8 +207,11 @@ bring_back() {
 leave() {
   rc=$?
   set +e
-  # A second signal does not break this off; the commands run do get it.
-  trap ':' HUP INT TERM
+  # A second signal does not break this off. Ignored, not caught with ':': in an
+  # EXIT trap, dash gives a command during which a caught signal arrived the exit
+  # status of the script, here often 0, so one that was killed would read as done.
+  # A command under `timeout` still gets the signal.
+  trap '' HUP INT TERM
   if [ "$complete" = no ]; then
     [ "$rc" -eq 0 ] || said=${said:-"a command failed unexpectedly (output in the journal)"}
     # First the room it takes: a full disk also stops PostgreSQL and state.json.

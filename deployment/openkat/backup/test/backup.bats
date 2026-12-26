@@ -85,6 +85,38 @@ stub_first() {
   chmod +x "$BATS_TEST_TMPDIR/first/$1"
 }
 
+# last_write <sh commands>: run by the jq that writes the outcome, in the exit
+# trap: the last change of state.json.
+last_write() {
+  stub_first jq "case \"\$*\" in *'del(.[\$gone])'*) : >'$BATS_TEST_TMPDIR/reached'; $1 ;; esac"
+}
+
+@test "a signal during the last write of a back-up that succeeded leaves state.json whole" {
+  # To the script and to jq, as systemd signals every process of the unit.
+  last_write 'kill -TERM $PPID; kill -TERM $$'
+  PATH="$BATS_TEST_TMPDIR/first:$PATH" run backup
+  echo "$output"
+  [ -e "$BATS_TEST_TMPDIR/reached" ]
+  [ -s "$STATE" ]
+  [ "$(state .ever_ran)" = true ]
+  [ "$(state .last_nightly.result)" = complete ]
+  # The last write itself got through, not only the guard against an empty file.
+  [ "$status" -eq 0 ]
+  [ "$(state .nightly_busy)" = null ]
+}
+
+@test "an empty new state.json never takes the place of the old one" {
+  last_write 'exit 0'
+  PATH="$BATS_TEST_TMPDIR/first:$PATH" run backup
+  echo "$output"
+  [ -e "$BATS_TEST_TMPDIR/reached" ]
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"writing state.json failed"* ]]
+  [ -s "$STATE" ]
+  [ "$(state .ever_ran)" = true ]
+  whole "$NIGHTLY/$(today)"
+}
+
 # cut_off: a back-up that is killed at the archive of xtdb-data.
 cut_off() {
   # Its parent is `timeout`, and the parent of that the script.
@@ -842,6 +874,21 @@ fails_with() {
   grep -qx 'ExecStart=/usr/local/lib/openkat/backup.sh' "$unit"
   grep -qx 'OnCalendar=\*-\*-\* 03:00:00 UTC' "$SRC/backup/openkat-backup.timer"
   grep -qx 'Persistent=false' "$SRC/backup/openkat-backup.timer"
+}
+
+@test "the unit needs the mount of backups/, and gives a stopped back-up time to start OpenKAT again" {
+  unit="$SRC/backup/openkat-backup.service"
+  sed -n '/^\[Unit\]/,/^\[Service\]/p' "$unit" | grep -qx 'RequiresMountsFor=/opt/openkat/backups'
+  grep -qx 'KillMode=control-group' "$unit"
+  limit() { sed -n "s/^$1=\([0-9]*\).*/\1/p" "$SCRIPT"; }
+  query=$(limit query_limit)
+  stop=$(limit stop_limit)
+  # The command being ended, the archive container, `up` with the 60 s of a run
+  # that was told to stop, PostgreSQL stopped again, and a look at what runs.
+  sum=$((10 + (query + 10) + (60 + 60 + 10) + (stop + 10) + (query + 10)))
+  seconds=$(sed -n 's/^TimeoutStopSec=\([0-9]*\)s$/\1/p' "$unit")
+  echo "sum $sum s, limit $seconds s"
+  [ "$seconds" -ge "$sum" ]
 }
 
 @test "bad usage and bad settings are refused" {

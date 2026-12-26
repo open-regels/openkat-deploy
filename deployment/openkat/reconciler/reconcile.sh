@@ -339,6 +339,10 @@ work=$(mktemp -d "$dir/.run.XXXXXX")
 # an open crisis room can be seen (top of this file).
 # shellcheck disable=SC2317,SC2329 # called by the trap
 leave() {
+  # A second signal does not break this off. Ignored, not caught with ':': in an
+  # EXIT trap, dash gives a command during which a caught signal arrived the exit
+  # status of the script, so a stop that worked would read as failed.
+  trap '' HUP INT TERM
   if [ "$cmd" = run ] && [ "$verified" = no ] && [ -z "$closed" ]; then
     if [ "$stale" = yes ] || { [ -z "$open_rel" ] && [ "$asked" = no ]; }; then ask_site || true; fi
     if [ -n "$open_rel" ]; then
@@ -378,10 +382,11 @@ secrets() {
 jget() { jq -r "($1) // empty" "$state_file"; }
 
 # jset [jq options] <filter>: update state.json atomically; left as it is when
-# jq cannot write the new one (a full disk), or ever_ran would be lost with it.
+# jq cannot write the new one (a full disk) or the new one is empty, or ever_ran
+# would be lost with it.
 jset() {
   jq "$@" "$state_file" >"$state_file.tmp" &&
-    mv -f "$state_file.tmp" "$state_file"
+    [ -s "$state_file.tmp" ] && mv -f "$state_file.tmp" "$state_file"
 }
 
 # bounded <seconds> <command...>: run with a time limit where `timeout` exists;
