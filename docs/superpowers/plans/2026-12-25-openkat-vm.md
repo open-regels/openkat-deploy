@@ -204,7 +204,7 @@ Pull request: **A** Tasks 0 to 11 (this repository, before go-live). Task 13 is 
 **Interfaces:**
 - `secrets.sh`: no input. Writes `/opt/openkat/.env` (0600, owner of `/opt/openkat`) with every key of `.env.example`, each secret `openssl rand -hex 25`, the URIs built from them as `.env-dist` builds them. Leaves an existing `.env` alone and says so. Ends with `DONE`.
 - `superuser.sh`: env `SUPERUSER_EMAIL`, `SUPERUSER_NAME`, `SUPERUSER_PASSWORD` (at least 24 characters). Runs `docker compose -p openkat -f /opt/openkat/current/compose.yml --env-file /opt/openkat/.env exec -T -e DJANGO_SUPERUSER_PASSWORD rocky python3 manage.py createsuperuser --noinput --email "$SUPERUSER_EMAIL" --full_name "$SUPERUSER_NAME"` as `openkat`, the password in the environment only. Refuses while the state is not `running`. Ends with `DONE`.
-- `hold.sh`: env `HOLD_REASON`; non-empty writes `/opt/openkat/hold` (owner `openkat`), empty removes it. Ends with `DONE`.
+- `hold.sh`: env `HOLD_ACTION=hold|release`; `hold` needs `HOLD_REASON` and writes `/opt/openkat/hold` (owner `openkat`), `release` removes it and takes no reason. `HOLD_FORCE=yes` releases in spite of a recorded risk. An explicit action, because Azure drops empty parameters. Ends with `DONE`.
 - All: `OKAT_PREFIX` for tests; print no secret.
 
 - [ ] **Step 1: Write the failing tests**: `"secrets.sh writes every key of .env.example, 0600"`, `"secrets.sh leaves an existing .env alone"`, `"no value of .env appears in secrets.sh's output"`, `"superuser.sh refuses a short password"`, `"superuser.sh refuses when the state is not running"`, `"superuser.sh never puts the password in an argument"` (docker stub logs argv), `"hold.sh writes and removes the hold file"`.
