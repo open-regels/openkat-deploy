@@ -44,7 +44,7 @@ jobs:
         if: always()
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24.22.2'
+          node-version: '24.24.0'
       - name: Validate renovate.json
         if: always()
         # Pinned by hand, because Renovate does not manage an inline npx argument.
