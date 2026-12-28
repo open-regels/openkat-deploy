@@ -34,7 +34,7 @@ For an admin of the `open-regels` organisation. Tick them off here, with the dat
 | zizmor | `version` in `zizmor.yml` | 1.29.0 | Renovate; merge the action's update first |
 | semgrep | `semgrep==` in `semgrep.yml` | 1.176.1 | by hand |
 | Renovate's validator | `renovate@` in `zizmor.yml` | 44.50.3 | by hand |
-| The nine images of the stack | tag and digest in `deployment/openkat/compose.yml` | as there | Renovate for digests and patches; by hand for a new version of OpenKAT, PostgreSQL or XTDB |
+| The nine images of the stack | tag and digest in `deployment/openkat/compose.yml` | as there | Renovate for digests and patches; by hand for a new version of OpenKAT, PostgreSQL, XTDB or RabbitMQ |
 | Docker's signing key for apt | fingerprint in `deployment/openkat/provision/cloud-init.yaml` | | by hand |
 
 Not pinned, on purpose:

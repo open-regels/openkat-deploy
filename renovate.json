@@ -42,6 +42,13 @@
       "matchUpdateTypes": ["major", "minor"],
       "minimumReleaseAge": "14 days",
       "enabled": false
+    },
+    {
+      "description": "RabbitMQ stays on the version that the OpenKAT release has in its own compose file. A minor or major version of RabbitMQ comes by hand, together with the OpenKAT release that moves to it. Renovate only proposes digests and patches.",
+      "matchPackageNames": ["rabbitmq"],
+      "matchUpdateTypes": ["major", "minor"],
+      "minimumReleaseAge": "14 days",
+      "enabled": false
     }
   ]
 }

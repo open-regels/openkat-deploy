@@ -465,7 +465,7 @@ A new version of OpenKAT is one pull request that changes `deployment/openkat/co
 OpenKAT is down while it is installed, usually for some minutes. Scans that are busy are lost.
 
 Renovate proposes new digests and patch versions. It never proposes a new minor or major
-version of OpenKAT, PostgreSQL or XTDB. Look yourself at the
+version of OpenKAT, PostgreSQL, XTDB or RabbitMQ. Look yourself at the
 [releases of OpenKAT](https://github.com/SSC-ICT-Innovatie/nl-kat-coordination/releases).
 Updates of images from `docker.underdark.nl` wait in the Dependency Dashboard (an issue in
 this repository) under the pending checks, until you tick them.
