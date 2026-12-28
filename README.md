@@ -54,10 +54,8 @@ sets it itself, when a person has to look first.
 You need Linux (or WSL on Windows) with `az`, `jq`, `curl`, `git`, `tar`, `xz` and an SSH
 key in `~/.ssh/id_ed25519`.
 
-`az` has to be version 2.73.0 or later: older ones cannot make an Azure Backup of this kind of VM
-(Trusted Launch, with a Standard policy;
-[Microsoft's list](https://learn.microsoft.com/en-us/azure/backup/backup-support-matrix-iaas)).
-`az version` shows yours, and `az upgrade` updates it.
+Use `az` version 2.73.0 or later. The first deployment was done with 2.94. `az version` shows
+yours, and `az upgrade` updates it. The VM has the security type `Standard`, not Trusted Launch.
 
 Run every command for your own computer in the directory of this repository:
 
@@ -76,6 +74,18 @@ export OKAT_SUBSCRIPTION="$SUBSCRIPTION"
 ```
 
 `az account list --output table` shows the names.
+
+**The first time in a subscription**, switch on the Azure service for back-ups. Without it,
+`provision.sh` cannot make the vault. It does no harm when it is on already:
+
+```
+az provider register --subscription "$SUBSCRIPTION" \
+  --namespace Microsoft.RecoveryServices --wait
+```
+
+**Copying commands.** Copy them from this page on GitHub or from the file itself. A terminal can
+break a long line in two, and then each half runs as a command of its own. When the prompt is
+only `>`, press Ctrl-C and paste again.
 
 To sign in to the VM, ask for its address and use it:
 
@@ -271,7 +281,9 @@ day-month-year:
 az backup protection backup-now --subscription "$SUBSCRIPTION" --resource-group rg-openkat --vault-name rsv-openkat --container-name vm-openkat --item-name vm-openkat --backup-management-type AzureIaasVM --retain-until <dd-mm-yyyy>
 ```
 
-This can take hours. Then look at what it made:
+This can take hours; the first one took an hour. Azure can also have started one by itself. Then
+this one says `Failed`, with "another backup operation is currently in progress": that is no
+problem, wait for the other one. Then look at what it made:
 
 ```
 az backup recoverypoint list --subscription "$SUBSCRIPTION" --resource-group rg-openkat --vault-name rsv-openkat --container-name vm-openkat --item-name vm-openkat --backup-management-type AzureIaasVM --query "[].{time:properties.recoveryPointTime, type:properties.recoveryPointType}" --output table
@@ -291,15 +303,39 @@ the time of last night. That shows that the timer works.
 
 1. Look at each host in [SCOPE.md](SCOPE.md). Confirm it with a pull request that fills in
    the column `Confirmed`.
-2. In OpenKAT, open **Objects** and add each confirmed host as a `Hostname`, in the network
-   `internet`. Give it the clearance level that [SCOPE.md](SCOPE.md) allows: L1, or for a VM at
-   most L2. **Not higher:** OpenKAT passes the level on to the address of the host, and most of
+2. Make a file with the confirmed hosts, outside this repository, for example
+   `~/openkat-hosts.csv`:
+
+   ```
+   name,network,clearance
+   ttl.open-regels.nl,internet,1
+   linkeddata.open-regels.nl,internet,1
+   ```
+
+   The last column is the clearance level that [SCOPE.md](SCOPE.md) allows: `1`, or at most `2`
+   for a VM. **Not higher:** OpenKAT passes the level on to the address of the host, and most of
    our hosts share their address with others.
-3. Enter nothing else, and give no other object a clearance level.
-4. Under **KAT-alogus**, enable the plugins you want.
-5. The next day, look under **Objects** at the addresses (`IPAddressV4`, `IPAddressV6`) with
+3. In OpenKAT, open **Objects** and choose **Upload CSV**. Take `Hostname` as the object type, and
+   the file. Then look under **Objects**: every host is there once, with the right level and
+   `Declared`.
+4. Enter nothing else, and give no other object a clearance level.
+5. Under **KAT-alogus**, start with these three plugins: **DNS records**, **DNSSEC** and **RPKI**.
+   They only look things up, about the hosts themselves. Leave these off:
+   - **DNS zone**, **Subfinder** and **CRT**: they look for more hosts in the whole zone, also
+     outside the scope.
+   - **Shodan**, **Shodan InternetDB**, **LeakIX** and **Censys**: they ask other companies about
+     our addresses, and most of those addresses are shared with others.
+6. The next day, look under **Objects** at the addresses (`IPAddressV4`, `IPAddressV6`) with
    level 2 or higher. Only the addresses of our VMs may be there. Is there another one? Set the
    host it belongs to back to L1.
+
+**What the first findings mean** (v1.23.0, December 2026):
+
+- **DNSSEC not enabled:** true for all of `open-regels.nl`, but the list is not complete. For a host
+  that is an alias (`CNAME`) the plugin often fails or reports nothing. So no finding does not mean
+  that DNSSEC is on. The same finding on a name server `ns…azure-dns…` is about Microsoft's zone.
+- **Name server without IPv6:** can show up in the first hours, and goes away when OpenKAT has
+  looked up the addresses.
 
 ### 9. Do the restore test
 
@@ -320,8 +356,13 @@ ssh -L 8080:127.0.0.1:8080 openkatadmin@<address of the VM>
 In that window, on the VM, start the helper:
 
 ```
-image=$(cat /opt/openkat/releases/*/compose.yml | awk '$1 == "image:" && $2 ~ /^caddy:/ { print $2; exit }')
-sudo docker run --rm -it --network openkat_default -p 127.0.0.1:8080:8080 "$image" caddy reverse-proxy --from http://localhost:8080 --to rocky:8000 --header-up "Host: openkat.open-regels.nl" --header-up "Origin: https://openkat.open-regels.nl"
+image=$(cat /opt/openkat/releases/*/compose.yml |
+  awk '$1 == "image:" && $2 ~ /^caddy:/ { print $2; exit }')
+sudo docker run --rm -it --network openkat_default \
+  -p 127.0.0.1:8080:8080 "$image" \
+  caddy reverse-proxy --from http://localhost:8080 --to rocky:8000 \
+  --header-up "Host: openkat.open-regels.nl" \
+  --header-up "Origin: https://openkat.open-regels.nl"
 ```
 
 Leave the window open. In Chrome, Edge or Firefox on your own computer, open
@@ -575,7 +616,9 @@ oc create
 
 ```
 for v in xtdb-data bytes-data; do
-  sudo docker run --rm --network none -v "openkat_$v:/v" -v "$S:/in:ro" "$image" tar -C /v -xzpf "/in/$v.tgz" && echo "$v is back"
+  sudo docker run --rm --network none \
+    -v "openkat_$v:/v" -v "$S:/in:ro" "$image" \
+    tar -C /v -xzpf "/in/$v.tgz" && echo "$v is back"
 done
 oc up -d --wait postgres
 ```
@@ -639,12 +682,14 @@ after step 2:
 
 ```
 cd /opt/openkat/repo
+id_of() { sudo -u openkat /usr/local/lib/openkat/reconcile.sh release-id "$1" 2>/dev/null; }
 C=$(for c in $(sudo -u openkat git rev-list refs/remotes/origin/main); do
-  if [ "$(sudo -u openkat /usr/local/lib/openkat/reconcile.sh release-id "$c" 2>/dev/null)" = "$R" ]; then echo "$c"; break; fi
+  if [ "$(id_of "$c")" = "$R" ]; then echo "$c"; break; fi
 done)
 echo "${C:-not found}"
 sudo -u openkat mkdir -p "/opt/openkat/releases/$R"
-sudo -u openkat git archive "$C" deployment/openkat/compose.yml deployment/openkat/Caddyfile deployment/openkat/static | sudo -u openkat tar -x --strip-components=2 -C "/opt/openkat/releases/$R"
+sudo -u openkat git archive "$C:deployment/openkat" compose.yml Caddyfile static |
+  sudo -u openkat tar -x -C "/opt/openkat/releases/$R"
 ls "/opt/openkat/releases/$R"
 cd /
 ```
@@ -753,12 +798,17 @@ it says so.
 The first two are on the same disk as the data. Only Azure Backup survives the loss of that
 disk, and **Microsoft does not support it for a VM that runs Docker**
 ([support matrix](https://learn.microsoft.com/en-us/azure/backup/backup-support-matrix-iaas),
-November 2026). The nightly back-ups on the disk are ordinary, finished files, so a restored disk
-may well be enough, but do not count on it before a restore has worked. Until then, copy a
-nightly back-up to your own computer now and then, to an encrypted disk:
+November 2026). So we do not rely on the running data on a restored disk, but on the nightly
+back-ups that are on it: those are ordinary, finished files. On 28 December 2026 they came back
+from Azure unchanged. Look at that again every year, in [the restore test](#the-restore-test).
+
+When a test fails, or when Azure Backup is off for a while, copy a nightly back-up to an encrypted
+disk of your own computer:
 
 ```
-(umask 077 && ssh openkatadmin@<address of the VM> sudo tar -C /opt/openkat/backups/nightly -cf - <date> > openkat-<date>.tar)
+D=<date>
+(umask 077 && ssh openkatadmin@<address of the VM> \
+  sudo tar -C /opt/openkat/backups/nightly -cf - "$D" > "openkat-$D.tar")
 ```
 
 A nightly back-up holds all secrets and all findings: do not copy it to a place where others can
@@ -844,7 +894,11 @@ can change the data for good, and **no snapshot is made first**.
 
 ### Azure Backup's copy
 
-Use this when the disk itself is lost or damaged, and the VM still works. It was not tried yet.
+Use this when the disk itself is lost or damaged, and the VM still works. Restoring the disk was
+tried on 28 December 2026, and the nightly back-ups on it were good. Starting OpenKAT from such a
+disk, step 3 and further, was not tried yet. When OpenKAT does not start well on the restored data,
+put back the nightly back-up that is on that disk, with
+[Recovering after an image change](#recovering-after-an-image-change) from step 1.
 
 1. Set the hold file, on your own computer. Without it the VM installs what is on `main` as soon
    as it has the old data:
@@ -887,8 +941,8 @@ Use this when the disk itself is lost or damaged, and the VM still works. It was
 
 ### The VM and its disk are both lost
 
-**This was never tried.** The steps follow from the scripts and from the help of `az` 2.94. Read
-them all first, and stop when a step does not give what it says. You get the data disk back from
+**Only steps 2 to 4 were tried**, on 28 December 2026, in another resource group. The rest follows
+from the scripts and from the help of `az` 2.94. Read them all first, and stop when a step does not give what it says. You get the data disk back from
 the vault, give it the name that `provision.sh` looks for, and make a new VM around it. Everything
 is on your own computer.
 
@@ -926,10 +980,17 @@ do not delete the resource group `rg-openkat`: the vault is in it.
 
    ```
    az storage account create --subscription "$SUBSCRIPTION" --resource-group rg-openkat --name <name of the storage account> --location westeurope --sku Standard_LRS --min-tls-version TLS1_2 --allow-blob-public-access false
-   az backup restore restore-disks --subscription "$SUBSCRIPTION" --resource-group rg-openkat --vault-name rsv-openkat --container-name vm-openkat --item-name vm-openkat --rp-name <name of the copy> --storage-account <name of the storage account> --target-resource-group rg-openkat
+   C=$(az backup container list --subscription "$SUBSCRIPTION" --resource-group rg-openkat \
+     --vault-name rsv-openkat --backup-management-type AzureIaasVM --query "[0].name" --output tsv)
+   I=$(az backup item list --subscription "$SUBSCRIPTION" --resource-group rg-openkat \
+     --vault-name rsv-openkat --query "[0].name" --output tsv)
+   az backup restore restore-disks --subscription "$SUBSCRIPTION" --resource-group rg-openkat \
+     --vault-name rsv-openkat --container-name "$C" --item-name "$I" \
+     --rp-name <name of the copy> --storage-account <name of the storage account> \
+     --target-resource-group rg-openkat
    ```
 
-   This can take hours. Look now and then, until it says `Completed`:
+   In the test, with a copy of the day before, this took two minutes. An older copy can take hours. Look now and then, until it says `Completed`:
 
    ```
    az backup job list --subscription "$SUBSCRIPTION" --resource-group rg-openkat --vault-name rsv-openkat --operation Restore --query "[].{status:properties.status, started:properties.startTime}" --output table
@@ -959,15 +1020,22 @@ do not delete the resource group `rg-openkat`: the vault is in it.
 ## The restore test
 
 Do this before the deployment counts as done, and after that once a year. It puts one nightly
-back-up on a new VM, and looks whether the organisation and its findings are there. It costs a
-few euros.
+back-up on a new VM, and looks whether the organisation and its findings are there. Then it gets
+the disk back from Azure Backup. It takes about an hour and a half and costs a few euros.
 
-**Never use `owner.sh` for the test VM.** It always acts on the real one.
+| Date | Nightly back-up on a new VM | Azure Backup |
+| --- | --- | --- |
+| 2026-12-28 | passed: IOU with the same 9 findings, from the back-up of 2026-12-28 | passed: the nightly back-ups of 2026-12-26 and 2026-12-27 were the same, from the copy of 2026-12-27 |
+
+**Never use `owner.sh` for the test VM.** It always acts on the real one. **Never restart the test
+VM** once OpenKAT is on it.
 
 1. Make the test VM, on your own computer:
 
    ```
-   ADMIN_SOURCE=<your address> RESOURCE_GROUP=rg-openkat-restoretest VM_NAME=vm-openkat-restoretest bash deployment/openkat/provision/provision.sh
+   export ADMIN_SOURCE=<your address>
+   RESOURCE_GROUP=rg-openkat-restoretest VM_NAME=vm-openkat-restoretest \
+     bash deployment/openkat/provision/provision.sh
    ```
 
    It has to say `(NOT the real OpenKAT: a test)`. Wait ten minutes and check
@@ -976,11 +1044,15 @@ few euros.
    is not stored there:
 
    ```
-   ssh openkatadmin@<address of the test VM> sudo mkdir -p /opt/openkat/backups/nightly
-   ssh openkatadmin@<address of the VM> sudo tar -C /opt/openkat/backups/nightly -cf - <date> | ssh openkatadmin@<address of the test VM> sudo tar -C /opt/openkat/backups/nightly -xpf -
+   N=/opt/openkat/backups/nightly
+   REAL=openkatadmin@<address of the VM>
+   TEST=openkatadmin@<address of the test VM>
+   ssh "$TEST" sudo mkdir -p "$N"
+   ssh "$REAL" sudo tar -C "$N" -cf - <date> | ssh "$TEST" sudo tar -C "$N" -xpf -
    ```
 
-3. **On the test VM**, put the secrets back and choose the copy:
+3. **On the test VM**, put the secrets back and choose the copy. Look first that the prompt says
+   `vm-openkat-restoretest`: the next step removes data.
 
    ```
    sudo chown -R openkat:openkat /opt/openkat/backups/nightly
@@ -991,13 +1063,16 @@ few euros.
 
 4. Do [When the old release is not on the VM](#when-the-old-release-is-not-on-the-vm), and
    then step 3 of [Recovering after an image change](#recovering-after-an-image-change).
-   Go on only after `LOADED`. **Do not do step 4.**
+   Go on only after `LOADED`. **Do not do step 4.** `No such volume` is fine: this VM is new.
 5. Start OpenKAT without the three services that scan, and without the public site. A test VM
    may never scan IOU:
 
    ```
-   oc up -d --no-deps --wait --wait-timeout 600 postgres rabbitmq crux octopoes_api octopoes_api_worker octopoes_api_scanprofiles bytes katalogus rocky rocky_worker && echo UP
-   oc ps --services --status running | grep -E 'scheduler|boefje|normalizer|caddy' || echo "no scanner runs"
+   oc up -d --no-deps --wait --wait-timeout 600 \
+     postgres rabbitmq crux bytes katalogus rocky rocky_worker \
+     octopoes_api octopoes_api_worker octopoes_api_scanprofiles && echo UP
+   oc ps --services --status running |
+     grep -E 'scheduler|boefje|normalizer|caddy' || echo "no scanner runs"
    ```
 
    **Good:** `UP` and `no scanner runs`.
@@ -1006,13 +1081,62 @@ few euros.
    A page can say that the scheduler does not answer: it is off.
 
    **Passed:** the organisation *IOU* is there, with its objects and findings.
-7. Delete the test. Look twice at the name:
+7. Test [the copy of Azure Backup](#testing-azure-backups-copy) too.
+8. Delete the test. It holds copies of all secrets and findings. Look twice at the name:
 
    ```
    az group delete --subscription "$SUBSCRIPTION" --name rg-openkat-restoretest
    ```
 
-Write the date of the test in the pull request or issue that asked for it.
+Add the date and the results to the table above, in a pull request.
+
+### Testing Azure Backup's copy
+
+This restores the disks into the test group and puts the data disk on the test VM, **next to** its
+own disk. Nothing starts from it. The real VM is only read. Everything is on your own computer.
+
+1. Look for the newest copy of the type `FileSystemConsistent`, and keep its `name`: step 2 of
+   [The VM and its disk are both lost](#the-vm-and-its-disk-are-both-lost).
+2. Do step 3 there, with `rg-openkat-restoretest` as the resource group of the storage account and
+   as `--target-resource-group`. The vault stays in `rg-openkat`. For `--storage-account`, give the
+   whole id, because the account is not in the group of the vault:
+
+   ```
+   az storage account show --subscription "$SUBSCRIPTION" --name <name of the storage account> \
+     --resource-group rg-openkat-restoretest --query id --output tsv
+   ```
+
+3. When the job says `Completed`, look for the restored data disk. It has 128 GB, nothing under
+   `System`, and another name than `disk-openkat-data`:
+
+   ```
+   az disk list --subscription "$SUBSCRIPTION" --resource-group rg-openkat-restoretest \
+     --query "[].{name:name, GB:diskSizeGB, system:osType}" --output table
+   ```
+
+4. Put it on the test VM, and open it read-only:
+
+   ```
+   az vm disk attach --subscription "$SUBSCRIPTION" --resource-group rg-openkat-restoretest \
+     --vm-name vm-openkat-restoretest --name <name of the restored disk> --lun 1
+   TEST=openkatadmin@<address of the test VM>
+   ssh "$TEST" sudo mkdir -p /mnt/azure-copy
+   ssh "$TEST" sudo mount -o ro /dev/disk/azure/scsi1/lun1-part1 /mnt/azure-copy
+   ssh "$TEST" sudo ls /mnt/azure-copy/backups/nightly
+   ```
+
+5. Compare one of those dates with the same back-up on the real VM:
+
+   ```
+   D=<date>
+   REAL=openkatadmin@<address of the VM>
+   sums() { ssh "$1" "sudo sh -c 'cd $2/$D && find . -type f -exec sha256sum {} + | sort -k2'"; }
+   a=$(sums "$TEST" /mnt/azure-copy/backups/nightly)
+   b=$(sums "$REAL" /opt/openkat/backups/nightly)
+   [ -n "$a" ] && [ "$a" = "$b" ] && echo SAME
+   ```
+
+   **Passed:** `SAME`.
 
 ## Maintenance
 
@@ -1063,7 +1187,15 @@ sudo docker image prune -a
 ### Every week
 
 Run `bash deployment/openkat/owner.sh check`. It is the only thing that tells you about a
-failed back-up.
+failed nightly back-up. It does not look at Azure Backup. This does:
+
+```
+az backup job list --subscription "$SUBSCRIPTION" --resource-group rg-openkat \
+  --vault-name rsv-openkat --operation Backup --output table \
+  --query "[].{status:properties.status, started:properties.startTime}"
+```
+
+**Good:** `Completed` for each of the last days.
 
 ### Renewing security.txt
 
