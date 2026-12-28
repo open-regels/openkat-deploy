@@ -311,7 +311,12 @@ recent snapshots are kept, as on Operaton ACC. `/opt/openkat/backups` is on the 
   5. the test resource group deleted afterwards.
 
   Restoring Azure Backup's disk copy, also after the loss of the VM and its disk together, is
-  described in the runbook but is not part of the test, and was never tried.
+  described in the runbook.
+
+  **Amended 28 December 2026:** both tests passed. The nightly back-up of that day gave IOU and
+  the same findings on a fresh VM. The disks also came back from Azure Backup, and the nightly
+  back-ups on them were the same as on the real VM. Getting them back is part of the test from now
+  on. Not tried: starting OpenKAT straight from a restored disk.
 
 ### 6.8 Azure resources
 
