@@ -65,7 +65,7 @@ x-openkat-env: &openkat-env
 services:
   rabbitmq:
     <<: *secrets
-    image: rabbitmq:3.12-management@sha256:c601bbed8c3138c74d13439d1db867c106ec76029c3c9e458c11e18c3de25b2e
+    image: rabbitmq:3.13-management@sha256:e582c0bc7766f3342496d8485efb5a1df782b5ce3886ad017e2eaae442311f69
     mem_limit: 512m
     memswap_limit: 512m
     environment:
